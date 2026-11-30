@@ -711,7 +711,7 @@ public enum RefinementFixtures {
             // The switch, with the latency it costs printed on it. `RefineSection` is private, so
             // the whole settings column is the smallest thing that can render it.
             sheet("refine-settings", CGSize(width: 620, height: 1_900),
-                  SettingsWindow(model: model(), unbounded: true)),
+                  SettingsWindow(model: model(), unbounded: true, devices: DualLocaleFixtures.microphones)),
         ]
     }
 

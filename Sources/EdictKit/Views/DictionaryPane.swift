@@ -126,6 +126,9 @@ struct DictionaryPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: D.space.md) {
             controls
+            if !model.ruleSuggestions.isEmpty {
+                RuleSuggestionsPanel(model: model)
+            }
             table
             fileFooter
         }
@@ -297,6 +300,50 @@ struct DictionaryPane: View {
         var copy = entry
         copy.enabled.toggle()
         model.dictionary.update(copy)
+    }
+}
+
+// MARK: - RuleSuggestionsPanel
+
+/// Rules offered because the user retyped a word the engine was unsure of.
+///
+/// Shown only while there is something to answer. The words are in memory only (they came out of
+/// another app's field), so the panel says plainly that ignoring them loses nothing.
+struct RuleSuggestionsPanel: View {
+
+    let model: AppModel
+
+    var body: some View {
+        PanelSurface("Suggested from your corrections") {
+            VStack(alignment: .leading, spacing: D.space.sm) {
+                ForEach(model.ruleSuggestions) { suggestion in
+                    HStack(spacing: D.space.sm) {
+                        Text(Self.describe(suggestion))
+                            .typeStyle(D.type.body)
+                            .foregroundStyle(D.color.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: D.space.sm)
+                        TapeButton("Add", role: .neutral) { model.accept(suggestion) }
+                            .accessibilityLabel("Add rule: \(Self.describe(suggestion))")
+                        TapeButton("Dismiss", role: .neutral) { model.dismiss(suggestion) }
+                            .accessibilityLabel("Dismiss: \(Self.describe(suggestion))")
+                    }
+                }
+                Text("Nothing is added until you choose Add. Suggestions you leave are forgotten when "
+                     + "Edict quits.")
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    static func describe(_ suggestion: RuleSuggestion) -> String {
+        switch suggestion.kind {
+        case .correction: "\u{201C}\(suggestion.heard)\u{201D} \u{2192} \u{201C}\(suggestion.typed)\u{201D}"
+        case .term: "Term: \(suggestion.typed)"
+        }
     }
 }
 

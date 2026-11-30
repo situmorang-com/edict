@@ -1,6 +1,8 @@
+import AppKit
 import AVFoundation
 import Foundation
 import Speech
+import SwiftUI
 import Testing
 @testable import EdictKit
 
@@ -345,5 +347,45 @@ struct MixedDictationEngineTests {
         let text = mixed.text.lowercased()
         #expect(text.contains("spreadsheet") || text.contains("financial"))
         #expect(text.contains("laporan") || text.contains("kirim") || text.contains("minggu"))
+    }
+}
+
+// MARK: - Proof sheets for the new settings panels
+
+/// `EDICT_RENDER_SETTINGS=1 EDICT_RENDER_DIR=<dir> swift test --filter renderNewSettingsSheets`
+@Suite("New settings panels")
+struct NewSettingsSheetTests {
+
+    @Test("Proof sheets render",
+          .enabled(if: ProcessInfo.processInfo.environment["EDICT_RENDER_SETTINGS"] == "1"))
+    @MainActor
+    func renderNewSettingsSheets() throws {
+        let directory = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["EDICT_RENDER_DIR"] ?? NSTemporaryDirectory(),
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sheets = DualLocaleFixtures.renderSheets().filter { $0.id.hasPrefix("settings-new") }
+        #expect(sheets.count == 3)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            guard let nsAppearance = NSAppearance(named: appearance) else { continue }
+            for sheet in sheets {
+                var image: NSImage?
+                nsAppearance.performAsCurrentDrawingAppearance {
+                    let renderer = ImageRenderer(
+                        content: sheet.view.environment(\.colorScheme, name == "dark" ? .dark : .light)
+                    )
+                    renderer.scale = 2
+                    image = renderer.nsImage
+                }
+                guard let image, let tiff = image.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else {
+                    Issue.record("could not rasterise \(sheet.id) \(name)")
+                    continue
+                }
+                try png.write(to: directory.appendingPathComponent("\(sheet.id)-\(name).png"))
+            }
+        }
     }
 }

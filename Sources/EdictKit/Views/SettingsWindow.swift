@@ -39,11 +39,16 @@ public struct SettingsWindow: View {
         self.unbounded = false
     }
 
-    init(model: AppModel, unbounded: Bool, locales: [Locale] = []) {
+    init(model: AppModel, unbounded: Bool, locales: [Locale] = [], devices: [MicrophoneDevice] = []) {
         self.model = model
         self.unbounded = unbounded
         self.preloadedLocales = locales
+        self.preloadedDevices = devices
     }
+
+    /// Render-harness seam, like `preloadedLocales`: placeholder microphones, so a proof sheet never
+    /// shows the names of the devices on the machine that rendered it.
+    private var preloadedDevices: [MicrophoneDevice] = []
 
     /// Render-harness seam: the locale list normally arrives from an `await` in a `.task`, which the
     /// offscreen rasteriser cannot wait for. Empty in the app.
@@ -89,6 +94,9 @@ public struct SettingsWindow: View {
                 SpeechModelSection(model: model, locales: locales)
                 SecondLanguageSection(model: model, locales: locales)
                 BehaviourSection(model: model)
+                ShortcutsSection(settings: model.settings)
+                MicrophoneSection(settings: model.settings, preloadedDevices: preloadedDevices)
+                SendingSection(settings: model.settings, history: model.history)
                 RefineSection(model: model)
                 RefineSelectionSection(settings: model.settings)
                 ImportSection(settings: model.settings)
@@ -584,8 +592,26 @@ private struct BehaviourSection: View {
                 RockerSwitch("Hold to talk", isOn: bind(\.pushToTalk),
                              caption: "Hold the key while you speak. Off means press once to start "
                                     + "and again to stop.")
+                RockerSwitch("Double-tap to lock", isOn: bind(\.doubleTapLock),
+                             caption: "Two quick taps keep recording on without holding the key; one "
+                                    + "more press stops it.")
+                    .disabled(!settings.pushToTalk)
+                    .opacity(settings.pushToTalk ? 1 : D.opacity.disabled)
+                RockerSwitch("Esc cancels a recording", isOn: bind(\.escapeCancels),
+                             caption: "Escape throws away the dictation in progress. Edict takes Esc "
+                                    + "only while it is recording.")
                 RockerSwitch("Insert text automatically", isOn: bind(\.autoInject),
                              caption: "Puts the text at your cursor. Off leaves it on the clipboard.")
+                RockerSwitch("Fit to the text around the cursor", isOn: bind(\.fitToCaret),
+                             caption: "Adds a space after a word and starts lowercase mid-sentence. "
+                                    + "Names in your dictionary keep their capitals.")
+                    .disabled(!settings.autoInject)
+                    .opacity(settings.autoInject ? 1 : D.opacity.disabled)
+                RockerSwitch("Wait for the app to read the paste", isOn: bind(\.restoreClipboardOnRead),
+                             caption: "Puts your clipboard back once the app has taken the text, not "
+                                    + "after a fixed delay. Slow apps then cannot paste the old clipboard.")
+                    .disabled(!settings.autoInject)
+                    .opacity(settings.autoInject ? 1 : D.opacity.disabled)
                 RockerSwitch("Show recording HUD", isOn: bind(\.showHUD),
                              caption: "A small floating panel while you dictate.")
                 RockerSwitch("Play sounds", isOn: bind(\.playSounds),
@@ -602,6 +628,281 @@ private struct BehaviourSection: View {
     /// `Settings` is `@Observable`, not `ObservableObject`, so there is no projected `$` binding.
     private func bind(_ path: ReferenceWritableKeyPath<Settings, Bool>) -> Binding<Bool> {
         Binding(get: { settings[keyPath: path] }, set: { settings[keyPath: path] = $0 })
+    }
+}
+
+// MARK: - Shortcuts
+
+/// The system-wide chords for acting on the last dictation, and the opt-in both-language reading.
+///
+/// Each chord is picked from a short fixed list (`GlobalChord`), for the reason the refine chord is:
+/// every one was checked free on a real machine, and a recorder would let the user bind `⌘V`.
+private struct ShortcutsSection: View {
+
+    let settings: Settings
+
+    private var hasSecondLanguage: Bool { settings.effectiveSecondaryLocaleIdentifier != nil }
+
+    var body: some View {
+        PanelSurface("Last dictation") {
+            VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch("Paste the last dictation again", isOn: bind(\.pasteLastEnabled),
+                             caption: "Types the newest dictation into whatever has focus — for when "
+                                    + "it landed on the clipboard or in the wrong field.")
+                chords(GlobalChord.pasteChoices, live: settings.pasteLastChord,
+                       enabled: settings.pasteLastEnabled) { settings.pasteLastChord = $0 }
+
+                SeamDivider(.horizontal)
+
+                RockerSwitch("Redo in the other language", isOn: bind(\.redoEnabled),
+                             caption: "Reads the last dictation again in your other language and "
+                                    + "replaces it where it landed. The audio is kept in memory only, "
+                                    + "until the next dictation.")
+                    .disabled(!hasSecondLanguage)
+                    .opacity(hasSecondLanguage ? 1 : D.opacity.disabled)
+                chords(GlobalChord.redoChoices, live: settings.redoChord,
+                       enabled: settings.redoEnabled && hasSecondLanguage) { settings.redoChord = $0 }
+
+                RockerSwitch("Listen for both languages", isOn: bind(\.mixedLanguageDictation),
+                             caption: "Dictations of \(Int(DictationController.mixedMinimumSeconds)) s or "
+                                    + "more are also read pause by pause in the other language. Slower, "
+                                    + "and a word at a pause can be cut.")
+                    .disabled(!hasSecondLanguage)
+                    .opacity(hasSecondLanguage ? 1 : D.opacity.disabled)
+
+                if !hasSecondLanguage {
+                    Text("Both need a second language, set above.")
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(D.color.textSecondary)
+                }
+            }
+        }
+    }
+
+    private func chords(_ choices: [GlobalChord], live: GlobalChord, enabled: Bool,
+                        choose: @escaping (GlobalChord) -> Void) -> some View {
+        HStack(spacing: D.space.sm) {
+            ForEach(choices) { chord in
+                TapeButton(role: .neutral, isLatched: chord == live, action: { choose(chord) }) {
+                    Text(chord.glyphs)
+                }
+                .accessibilityLabel(chord.glyphs)
+                .accessibilityAddTraits(chord == live ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : D.opacity.disabled)
+    }
+
+    private func bind(_ path: ReferenceWritableKeyPath<Settings, Bool>) -> Binding<Bool> {
+        Binding(get: { settings[keyPath: path] }, set: { settings[keyPath: path] = $0 })
+    }
+}
+
+// MARK: - Microphone
+
+/// Which microphone, what happens to other audio, and the silent-microphone warning.
+///
+/// The priority list is a list of Core Audio UIDs. Edict sets the *system* default input to the
+/// first connected one, so the choice is visible in Sound settings too. Empty means Edict leaves
+/// the system alone, which is what it always did.
+private struct MicrophoneSection: View {
+
+    let settings: Settings
+
+    /// Render-harness seam: the device list normally comes from Core Audio in a `.task`, which the
+    /// offscreen rasteriser does not run.
+    private let preloadedDevices: [MicrophoneDevice]
+
+    @State private var devices: [MicrophoneDevice]
+
+    init(settings: Settings, preloadedDevices: [MicrophoneDevice] = []) {
+        self.settings = settings
+        self.preloadedDevices = preloadedDevices
+        self._devices = State(initialValue: preloadedDevices)
+    }
+
+    var body: some View {
+        PanelSurface("Microphone") {
+            VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch("Warn when the microphone is silent", isOn: bind(\.warnWhenMicSilent),
+                             caption: "Says so on the HUD when a recording gets no sound at all — a "
+                                    + "muted headset, or the wrong input.")
+
+                VStack(alignment: .leading, spacing: D.space.sm) {
+                    SilkscreenLabel("Other audio while recording", weight: .tiny)
+                        .silkscreenDecorative()
+                    HStack(spacing: D.space.sm) {
+                        ForEach(QuietAudioMode.allCases) { mode in
+                            TapeButton(role: .neutral, isLatched: settings.quietOtherAudio == mode,
+                                       action: { settings.quietOtherAudio = mode }) {
+                                Text(mode.label)
+                            }
+                            .accessibilityAddTraits(settings.quietOtherAudio == mode ? .isSelected : [])
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                SeamDivider(.horizontal)
+
+                priority
+
+                RockerSwitch("Skip the built-in mic with the lid shut", isOn: bind(\.skipBuiltInMicWhenLidClosed),
+                             caption: "A closed MacBook hears mostly its own keyboard. Passed over only "
+                                    + "when another microphone on the list is connected.")
+                    .disabled(settings.microphonePriority.isEmpty)
+                    .opacity(settings.microphonePriority.isEmpty ? D.opacity.disabled : 1)
+            }
+        }
+        .task {
+            guard preloadedDevices.isEmpty else { return }
+            devices = MicrophoneCatalog.inputDevices()
+        }
+    }
+
+    @ViewBuilder private var priority: some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            SilkscreenLabel("Preferred microphones", weight: .tiny)
+                .silkscreenDecorative()
+            if settings.microphonePriority.isEmpty {
+                Text("None chosen: Edict uses the system's input, as set in Sound settings.")
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+            }
+            ForEach(Array(settings.microphonePriority.enumerated()), id: \.element) { index, uid in
+                HStack(spacing: D.space.sm) {
+                    Text("\(index + 1).")
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(D.color.textSecondary)
+                    Text(name(uid))
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(connected(uid) ? D.color.textPrimary : D.color.textSecondary)
+                        .lineLimit(1)
+                    if !connected(uid) {
+                        Text("Not connected")
+                            .typeStyle(D.type.silkscreenTiny)
+                            .foregroundStyle(D.color.textSecondary)
+                    }
+                    Spacer(minLength: D.space.sm)
+                    TapeButton(role: .neutral, size: .icon, action: { move(uid, by: -1) }) { Text("\u{2191}") }
+                        .disabled(index == 0)
+                        .accessibilityLabel("Move \(name(uid)) up")
+                    TapeButton(role: .neutral, size: .icon, action: { move(uid, by: 1) }) { Text("\u{2193}") }
+                        .disabled(index == settings.microphonePriority.count - 1)
+                        .accessibilityLabel("Move \(name(uid)) down")
+                    TapeButton(role: .neutral, size: .icon, action: {
+                        settings.microphonePriority.removeAll { $0 == uid }
+                    }) { Text("\u{2212}") }
+                        .accessibilityLabel("Remove \(name(uid))")
+                }
+            }
+            let unlisted = devices.filter { !settings.microphonePriority.contains($0.uid) }
+            if !unlisted.isEmpty {
+                HStack(spacing: D.space.sm) {
+                    ForEach(unlisted) { device in
+                        TapeButton(role: .neutral, action: { settings.microphonePriority.append(device.uid) }) {
+                            Text("+ " + device.name)
+                        }
+                        .accessibilityLabel("Add \(device.name)")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func connected(_ uid: String) -> Bool { devices.contains { $0.uid == uid } }
+
+    /// A device that is not plugged in is shown by its UID, which is all Edict stored.
+    private func name(_ uid: String) -> String { devices.first { $0.uid == uid }?.name ?? uid }
+
+    private func move(_ uid: String, by delta: Int) {
+        var list = settings.microphonePriority
+        guard let from = list.firstIndex(of: uid) else { return }
+        let to = from + delta
+        guard list.indices.contains(to) else { return }
+        list.swapAt(from, to)
+        settings.microphonePriority = list
+    }
+
+    private func bind(_ path: ReferenceWritableKeyPath<Settings, Bool>) -> Binding<Bool> {
+        Binding(get: { settings[keyPath: path] }, set: { settings[keyPath: path] = $0 })
+    }
+}
+
+// MARK: - Sending
+
+/// Pressing Return after a dictation: by phrase, or always in chosen apps.
+///
+/// Return is pressed only when Edict has evidence the text landed (the field changed, or the app
+/// read the paste) — otherwise it would send whatever was in the field before.
+private struct SendingSection: View {
+
+    let settings: Settings
+    let history: HistoryStore
+
+    @State private var phrasesDraft: String = ""
+
+    var body: some View {
+        PanelSurface("Sending") {
+            VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch("End with a phrase to send", isOn: Binding(
+                    get: { settings.sendPhraseEnabled }, set: { settings.sendPhraseEnabled = $0 }),
+                             caption: "Finish a dictation with one of these and Edict types the rest, "
+                                    + "then presses Return. Never in a terminal.")
+                VStack(alignment: .leading, spacing: D.space.xs) {
+                    SilkscreenLabel("Phrases, separated by commas", weight: .tiny)
+                        .silkscreenDecorative()
+                    RecessedWell(fill: .display, radius: D.radius.tight, inset: D.space.xs) {
+                        TextField("", text: $phrasesDraft)
+                            .textFieldStyle(.plain)
+                            .typeStyle(D.type.body)
+                            .foregroundStyle(D.color.displayInk)
+                            .onSubmit(commitPhrases)
+                            .accessibilityLabel("Send phrases")
+                    }
+                }
+                .disabled(!settings.sendPhraseEnabled)
+                .opacity(settings.sendPhraseEnabled ? 1 : D.opacity.disabled)
+
+                SeamDivider(.horizontal)
+
+                VStack(alignment: .leading, spacing: D.space.sm) {
+                    SilkscreenLabel("Always press Return in")
+                    let apps = AppToneRows.apps(from: history.transcripts, choices: [:])
+                    let rows = apps + settings.appAutoSend.sorted()
+                        .filter { id in !apps.contains { $0.bundleID == id } }
+                        .map { (bundleID: $0, name: $0) }
+                    if rows.isEmpty {
+                        Text("Apps appear here once you have dictated into them.")
+                            .typeStyle(D.type.explain)
+                            .foregroundStyle(D.color.textSecondary)
+                    }
+                    ForEach(rows, id: \.bundleID) { app in
+                        RockerSwitch(app.name, isOn: Binding(
+                            get: { settings.appAutoSend.contains(app.bundleID) },
+                            set: { on in
+                                if on { settings.appAutoSend.insert(app.bundleID) }
+                                else { settings.appAutoSend.remove(app.bundleID) }
+                            }))
+                    }
+                }
+                .disabled(!settings.autoInject)
+                .opacity(settings.autoInject ? 1 : D.opacity.disabled)
+            }
+        }
+        .onAppear { phrasesDraft = settings.sendPhrases.joined(separator: ", ") }
+        // Committed as typed: a settings window can be closed without any field losing focus.
+        .onChange(of: phrasesDraft) { commitPhrases() }
+    }
+
+    private func commitPhrases() {
+        let phrases = phrasesDraft.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if phrases != settings.sendPhrases { settings.sendPhrases = phrases }
     }
 }
 
@@ -1125,6 +1426,18 @@ private struct DictionarySection: View {
                                     + "and the one that always works.")
                 RockerSwitch("Fix capitalisation of terms", isOn: bind(\.termCaseNormalisation),
                              caption: "A term also corrects its own casing wherever it appears.")
+                RockerSwitch("Suggest rules from your corrections", isOn: bind(\.suggestRulesFromEdits),
+                             caption: "When you retype a word Edict was unsure of, it offers a rule on "
+                                    + "the Dictionary page. Nothing is added until you accept it, and "
+                                    + "unanswered suggestions are gone when Edict quits.")
+                    .disabled(!settings.measureEditRate)
+                    .opacity(settings.measureEditRate ? 1 : D.opacity.disabled)
+                RockerSwitch("Hint with names on screen", isOn: bind(\.screenBiasing),
+                             caption: "Reads the front window through Accessibility as you start "
+                                    + "speaking and hints the capitalised names it finds. Nothing it "
+                                    + "reads is stored.")
+                    .disabled(!settings.biasingEnabled)
+                    .opacity(settings.biasingEnabled ? 1 : D.opacity.disabled)
 
                 Stepped(
                     legend: "Hints sent",
@@ -1336,6 +1649,12 @@ private struct Stepped: View {
 @MainActor
 public enum DualLocaleFixtures {
 
+    /// Placeholder microphones for the settings sheets, never the rendering machine's own.
+    static let microphones = [
+        MicrophoneDevice(uid: "BuiltInMicrophoneDevice", name: "MacBook Pro Microphone", isBuiltIn: true),
+        MicrophoneDevice(uid: "contoso-usb-mic", name: "Contoso USB Microphone", isBuiltIn: false),
+    ]
+
     /// A model in the middle of an utterance, in one of the two languages.
     ///
     /// Reaches for the same `apply(_:)` entry points `DictationController` uses, so a rendered state
@@ -1422,7 +1741,31 @@ public enum DualLocaleFixtures {
                 .padding(D.space.md)
         }
 
+        func newPanels(_ configure: (Settings) -> Void) -> some View {
+            let model = PreviewFixtures.model()
+            configure(model.settings)
+            return VStack(alignment: .leading, spacing: D.space.md) {
+                ShortcutsSection(settings: model.settings)
+                MicrophoneSection(settings: model.settings, preloadedDevices: microphones)
+                SendingSection(settings: model.settings, history: model.history)
+            }
+            .padding(D.space.md)
+        }
+
         return [
+            // The panels added for the comparison work, as shipped and with everything chosen. The
+            // second has a remembered microphone that is unplugged, so its row's fallback shows.
+            sheet("settings-new-defaults", CGSize(width: S.column, height: 1_300), newPanels { _ in }),
+            sheet("settings-new-chosen", CGSize(width: S.column, height: 1_300), newPanels { settings in
+                settings.redoChord = .controlOptionR
+                settings.mixedLanguageDictation = true
+                settings.quietOtherAudio = .lower
+                settings.microphonePriority = ["contoso-usb-mic", "northwind-headset"]
+                settings.sendPhraseEnabled = true
+            }),
+            sheet("settings-new-no-second-language", CGSize(width: S.column, height: 1_300), newPanels { settings in
+                settings.secondaryLocaleEnabled = false
+            }),
             sheet("second-language", panel, section(ready())),
             sheet("second-language-collision", panel, section(collided())),
             sheet("second-language-same", panel, section(sameLanguage())),
@@ -1437,7 +1780,8 @@ public enum DualLocaleFixtures {
             // Taller than it was: the refine-selection panel was added below the refine panel, and a
             // sheet cropped above the thing being proved proves nothing.
             sheet("settings-column", CGSize(width: S.column, height: 2_560),
-                  SettingsWindow(model: PreviewFixtures.model(), unbounded: true, locales: locales)),
+                  SettingsWindow(model: PreviewFixtures.model(), unbounded: true, locales: locales,
+                                 devices: DualLocaleFixtures.microphones)),
             // Taller than `panel`: the picker grew a fifth row and the two prose blocks under it are
             // the whole reason these sheets exist. A sheet cropped above the copy proves nothing.
             // `-default` is the sheet to read for the new gesture: it has to make plain, in one

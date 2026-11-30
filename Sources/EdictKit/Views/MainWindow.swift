@@ -585,9 +585,11 @@ public enum PreviewFixtures {
                                                          heard: "cloud",
                                                          write: "Claude")) {}),
             sheet("window-settings", CGSize(width: D.size.windowMin.width * 0.62, height: 660),
-                  SettingsWindow(model: model(), unbounded: false, locales: locales)),
+                  SettingsWindow(model: model(), unbounded: false, locales: locales,
+                                 devices: DualLocaleFixtures.microphones)),
             sheet("window-settings-full", CGSize(width: D.size.windowMin.width * 0.62, height: 2_400),
-                  SettingsWindow(model: model(), unbounded: true, locales: locales)),
+                  SettingsWindow(model: model(), unbounded: true, locales: locales,
+                                 devices: DualLocaleFixtures.microphones)),
         ]
     }
 }
