@@ -540,6 +540,10 @@ Built, signed, installed and LAUNCHED a real SwiftUI .app from a bare SwiftPM ex
 ### Still unknown
 
 - I did NOT empirically confirm that a TCC grant actually persists across a rebuild, because granting Accessibility/Input Monitoring requires the user to click in System Settings. The evidence is strong but indirect: `codesign -d -r-` shows the designated requirement is cert+identifier based and stayed byte-identical across a clean rebuild and a deliberate source change. Worth a 2-minute manual confirmation: grant Accessibility, rebuild, re-check that AXIsProcessTrusted() is still true.
+
+  **Observed 2026-11-26.** A bundle rebuilt six minutes earlier — new binary hash, same designated
+  requirement — passed the Input Monitoring gate and created its consuming tap within a second of
+  its first launch. See "A second installed copy is an old build writing the user's history".
 - Whether `com.apple.security.device.audio-input` is strictly required for mic access on a NON-sandboxed app under `--options runtime` was not tested, because doing so would pop a microphone consent dialog at the user. It is included (harmless) and verified to embed correctly. If the mic probe elsewhere in this project already exercised AVAudioEngine input from an .app, that answers it.
 - Whether CGEventTapCreate / AXUIElement text injection works under this exact self-signed + hardened-runtime configuration was not exercised here (it needs Input Monitoring and Accessibility grants). The non-sandbox requirement is established from the sandbox container redirection, not from a failed tap.
 - macOS 26+ also supports the new Icon Composer `.icon` asset format. The classic `.icns` route works and the system applies its standard shadow/masking treatment, but I did not test whether a `.icon` file yields a better result on Tahoe-style icon rendering (liquid glass / tinted modes).
@@ -640,6 +644,94 @@ to be sure both attributes are on.
   dictionary layer an import gets when the general model is in use.
 - One module and one analyzer per file, never reused — §3 applies unchanged, and `ImportQueue` is
   serial partly because of it.
+
+---
+
+## File transcription — the Whisper route (2026-11-26)
+
+**Verified:** partly. What was run on this machine (Apple M5 Pro, 24 GB) is listed first; what was
+not is listed last, and the second list is the longer one.
+
+Edict hands an imported file to the external `transcribe-meeting` command and reads back the JSON it
+writes (CONTRACTS amendment 51). The method's own measurements — pieces against whole-file runs,
+large-v3 against large-v2, what a prompt does — are in that tool's README and were not repeated here.
+
+### Run here
+
+| What | Result |
+|---|---|
+| The tool alone, 150 s cut from a real two-voice meeting | 37 s wall: large-v3 17.6 s, large-v2 18.9 s, speakers 0.6 s |
+| `MeetingLiveTests.endToEnd`: 14.3 s of `say` speech through `ImportQueue` and the installed tool, started with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` | 8.1 s wall, 44 words, 44 segments, quality `good`, no warning |
+| Same run, the name "Contoso" | came back "Contazo" from both models — the synthetic voice, so the test does not require it |
+| Offline suite | 24 tests across three suites pass with a shell script standing in for the tool |
+| SIGTERM to the real tool mid-run, 20-minute clip | tool exited 143 and its `whisperkit-cli` child was gone within 3 s |
+
+The bare `PATH` matters: an app started from Finder gets exactly that, and the tool finds `python3`,
+`whisperkit-cli` and `ffmpeg` by name. `MeetingTool.childEnvironment` puts `~/.local/bin`,
+`/opt/homebrew/bin` and `/usr/local/bin` in front.
+
+The 8.1 s figure is with both models already in the file cache from the run before it. The queue's
+progress estimate assumes 20 s of start-up plus the audio's length divided by 3.3; the 3.3 is the
+tool's own figure for a 2 h 19 min recording (about 42 minutes), not one taken through Edict.
+
+### Traps
+
+**`Process.terminate()` reaches only the tool, not what it started.** `transcribe-meeting` is a
+Python script that runs `whisperkit-cli`; SIGTERM to Python leaves the child reading 3 GB models on
+the Neural Engine for as long as the pass had left to run. The tool now answers SIGTERM by sending
+it to its own children before it exits. `cancelTerminatesTheTool` proves Edict's half with a script
+that sleeps. The tool's half was checked by hand: started on a 20-minute clip, sent SIGTERM seven
+seconds in with `whisperkit-cli` running as its child, and three seconds later both were gone and the
+tool had exited 143.
+
+**The tool's step lines name the file.** Its first line is `<filename>: <length> long`, and its last
+is the output path. Only lines matching a known step become anything a caller sees
+(`MeetingTool.step(fromLine:)`), and a failure reason is logged `.private`.
+
+**`ImportQueue.cancel` aborts the speech engine for the running item.** That is right for an Apple
+import and wrong for this one, which never held the engine: a user dictating while a forty-minute
+job is cancelled would have lost the dictation. `runningIsMeeting` gates it, and
+`cancelStopsTheJob` asserts the engine was not touched.
+
+**Quitting does not cancel a task.** The process exits before a cancellation is delivered, so a
+Whisper run outlived Edict on Cmd-Q and its `--out` folder (the transcript, several times over)
+stayed in the temporary directory. `AppModel.shutdown` now calls `MeetingTool.stopAllRuns()`, which
+sends SIGTERM to every running tool and deletes its folder synchronously; folders older than a day
+left by a crash or a force-quit are removed at the start of the next run. `stopAllRuns` is
+process-wide, which is why the test suite that runs real processes is `.serialized`: in a suite of
+its own the quit test killed a parallel test's tool.
+
+**Two Edict processes are two writers on `history.json`.** Each reads the file once and saves its
+whole in-memory array over it, and each installs a hotkey tap. `build/Edict.app` has the same bundle
+id as the installed copy and is registered with LaunchServices, so Spotlight can open it. Since
+2026-11-27 a second process activates the first and exits in `applicationWillFinishLaunching`,
+before either store is read. Measured: `open -n build/Edict.app` with the installed copy running
+logged "another Edict is running (pid 75425); handing over and exiting" 3 s after launch, one Edict
+process remained, and `history.json` and `dictionary.json` were byte-identical before and after.
+Files the second process was opened with are dropped, not forwarded.
+
+**History is loaded by the main window's `.task`.** A file opened from the Finder or the Dock, or
+through File › Open, can reach the queue first, and an import finishing before the load would save a
+history of one entry over the file. Those two routes now go through `enqueueImportsOnceLoaded`,
+which holds the files until `bootstrap` has read both stores. This was not reproduced; it was found
+by reading the code, and the hold is not covered by a test.
+
+### Not verified
+
+- **Nobody has dropped a file on the built app.** The route was driven from a test process. The
+  installed `Edict.app` was built and signed with this code and never launched by an agent.
+- A real meeting through Edict. The longest audio that went through Edict's code is 14.3 s of
+  synthetic speech.
+- Cancelling a real run *from Edict's Cancel key*. The signal was sent by hand, not by the app.
+- `--language id`. Every figure in the tool's README was taken with the base pass forced to
+  English. An `id-ID` row sends `id`, which is the same pipeline in a configuration nobody measured.
+- A recording that switches between Indonesian and English. The tool handles that with a second
+  pass over hand-picked ranges, which Edict does not run: the transcript is one forced language
+  throughout, and Whisper translates the other one into it.
+- A missing model, a missing `whisperkit-cli`, and a tool older than the JSON layout, other than
+  through the stand-in script.
+- The proof sheets `pane-import-whisper` and `settings-import-whisper` were rendered and looked at
+  in light appearance only.
 
 ---
 
@@ -1044,6 +1136,17 @@ with no AX write, no posted keystroke, and no contact with the frontmost app. **
 than reading it:** a dev machine has Accessibility granted, so an ambient gate takes the AX rung and
 the test passes or fails depending on whose Mac ran it.
 
+## A test that passed only where the terminal had Accessibility
+
+`RefineGestureController.run()` refuses at `closedGate()` before it captures a key or shows a panel,
+and that gate called `AXIsProcessTrusted()` for the test process itself. 33 assertions across
+`RefineGesture` and `Spoken commands — gesture` therefore passed in a terminal that had been granted
+Accessibility and failed everywhere else, including an agent's shell, where every gesture came back
+`.refused("Edict needs Accessibility permission…")`. The gate is now an init parameter defaulting to
+the real check; both rigs pass `{ nil }`, and `closedGateRefusesFirst` pins what a closed gate must
+do: no key captured, no panel, no model call, no replacement. 2026-11-27: the full suite passed
+three times in a row in a shell without Accessibility (871 tests).
+
 ## swift-testing parallelises across suites; `.serialized` only orders within one
 
 Measured with two `.serialized` suites in this target: `peak=2`, interleaved as
@@ -1097,3 +1200,93 @@ route untestable.
 **Installed-state depends on `attributeOptions`.** `fr-FR` reads *installed* with `[]` and *missing*
 with the confidence + time-range options this app actually requests. Only a module built with the real
 options can answer "is this installed"; a cheap probe will tell you yes and then the import fails.
+
+## A second installed copy is an old build writing the user's history (2026-11-26)
+
+`build-app.sh install` has only ever written `~/Applications/Edict.app`. A second copy sat in
+`/Applications`, build 202608281430, which the script never put there, under the same bundle id.
+Hours after a fresh install to `~/Applications`, the copy found running was that one: a build from
+28 August, started at 20:24:50, which saved a dictation into `history.json` at 20:26:12.
+
+**It lost nothing, and that was measured rather than assumed.** `writeAtomically` copies the
+outgoing file to `history.json.bak` before every replace, so the `.bak` on disk was the store exactly
+as it stood before that save. The two were compared by entry id, key set and value, printing counts
+and key names only: 92 entries before, 93 after, the 92 identical in every key, the one addition
+the dictation itself. That is luck in the data, not a property of the format. `load()` keeps only
+the keys `Transcript` declares and `save()` re-encodes the whole array, and the working tree
+declares `editCheck` where the August build does not; no entry carried one yet.
+
+**The working tree's stores, then the rebuilt bundle, against the same files** — 5466d75 plus the
+uncommitted change, 93 history entries, 11 dictionary entries. The first three rows are a scratch
+executable linking the working tree's `EdictKit` (debug) and pointed at copies; the last two are the
+installed release bundle.
+
+| Run | Result |
+|---|---|
+| `HistoryStore.load()` | 93 entries, nothing recovered, nothing quarantined, no file written |
+| `DictionaryStore.load()` | 11 entries (10 terms, 1 correction), no file written |
+| `save()` on both | `history.json` and `dictionary.json` byte-identical to what was read; each `.bak` is the file as it stood before the save |
+| Installed bundle on a copy, `open -g --env EDICT_SUPPORT_DIR=<dir>`, left 9 s | the copy's three files byte-identical; the real directory untouched; no `com.edict.app` default added, removed or changed |
+| Installed bundle on the real directory, first 8 s | the three files byte-identical; no error or fault line from `com.edict.app` |
+
+**The grants followed the bundle.** Both copies had the designated requirement
+`identifier "com.edict.app" and certificate root = H"a3fc94d5…"`. With the `/Applications` copy
+deleted, the rebuilt `~/Applications` copy logged `hotkey monitor live … trigger=live` and
+`refine trigger tap installed (keyDown only, consuming)` within a second of launch. The first is
+logged only past `PermissionProbe.inputMonitoringGranted`; the second is the tap whose failure path
+reads "Accessibility is not granted".
+
+> After `install`, list the copies — `mdfind 'kMDItemCFBundleIdentifier == "com.edict.app"'` — and
+> check which one is running: `pgrep -lf '/Edict\.app/Contents/MacOS/Edict'`. `build/Edict.app` is
+> always in that list, and after an `install` run it is the same build as the installed one.
+>
+> To exercise the installed bundle with its real grants and none of the real data, start it with
+> `open -g --env EDICT_SUPPORT_DIR=<dir> ~/Applications/Edict.app`. `ps eww -p <pid>` shows whether
+> the variable arrived, and the `support directory overridden` line in the log shows it was read.
+
+**Two shell traps met on the way.** In zsh `log` is a builtin, so `log show … 2>/dev/null` prints
+nothing and reads as an app that logged nothing: call `/usr/bin/log`. And `${PIPESTATUS[0]}` is
+bash; zsh's is `$pipestatus[1]`, so a status check written the bash way printed an empty string
+after a build that had succeeded.
+
+### Not verified
+
+- A dictation with the rebuilt bundle. No key was pressed and nothing was spoken.
+- Whether any prompt appeared on screen. The run could not see the display; it saw only that both
+  taps came up.
+- What a build without `editCheck` does to an entry that carries one. Reasoned from `save()`, not
+  run: expect the key to be dropped from every entry that build rewrites.
+- Whether "Open at login" was registered against the deleted path. `SMAppService.mainApp.status`
+  can only be read from inside the app.
+
+## Redo in the other language, and the both-language reading (2026-11-28)
+
+Measured with `EDICT_SPEECH_TESTS=1 swift test --filter MixedDictationEngine` on an M5 Pro, macOS 27.
+The audio is synthetic: `say` with the voices Samantha (en-US) and Damayanti (id-ID), converted to
+16 kHz Int16 mono and fed through `UtteranceAudio` exactly as a dictation's samples are kept. No
+microphone and no human voice were used.
+
+| Case | Result |
+|---|---|
+| An Indonesian sentence read as en-US (the mistake the redo exists to fix) | garbage; 12 of 12 words low-confidence |
+| The same samples redone in id-ID | correct; 0 of 15 low-confidence; 0.338 s |
+| 11.98 s of Indonesian then English, both-language reading | id-ID and en-US chosen in 3 sections; 0 of 23 low-confidence; 2.68 s |
+
+What the both-language reading costs, seen in the same run: a word at a section boundary was cut
+("Budi," came back as "bud"), and nothing puts punctuation between sections. This is why
+`mixedLanguageDictation` is off by default and only replaces the ordinary transcript when it found
+two languages.
+
+Engine traps found while writing these tests:
+
+- `AnalyzerInput(buffer:)` traps (SIGTRAP in `AnalyzerInput.data(from:)`) when handed a Float32
+  buffer. `UtteranceAudio.append(buffer:)` checks the format before anything builds an input.
+- An `AudioFileImporter` used as an unnamed temporary is released after `start()`, and its stream
+  never finishes: the test hung for ten minutes. Bind it to a name and keep it alive.
+- A fresh `AVAudioPCMBuffer` is not zeroed. A "silence" buffer has to be written with zeros.
+
+### Not verified
+
+- The ⌃⌥L chord was never pressed, and a redo has not replaced text in another app.
+- Neither feature has heard a real voice or a real microphone.
+

@@ -71,6 +71,13 @@ words-per-minute it achieved and flags the transcript when it looks like this, s
 app rather than from reading the result. For that class of audio, use a tool built around a model
 trained for it.
 
+Edict can hand a file to one. With the `transcribe-meeting` command installed (it is not part of
+this repository, and neither are its models), an imported file is read by Whisper large-v3 and
+large-v2 in short pieces, the two readings are compared, and speakers are labelled A, B, C. That is
+slow on purpose: its author measured about 42 minutes for a 2 h 19 min meeting. Without the command,
+or with the switch under Settings › Import off, files use Apple's models as described above. Live
+dictation never uses it.
+
 **There is no automatic language detection**, because the framework has no language-identification
 head. Live dictation uses ⇧⌥ to pick the second language per utterance. Imports can opt into a
 two-transcript scorer, off by default, which transcribes twice and keeps the better-scoring result — it
@@ -224,7 +231,9 @@ open, and `start()` on a finished analyzer silently no-ops, losing the utterance
 `DictationTranscriber`, `SpeechDetector` — and none separates voices. A multi-person recording
 arrives as one block of text with no names and no turn breaks. The app states this where you would
 look for it rather than letting you find out on a meeting recording. Doing it properly needs Whisper
-plus pyannote, which is gigabytes of weights against this app's few megabytes.
+plus pyannote, which is gigabytes of weights against this app's few megabytes. Edict ships neither;
+the optional `transcribe-meeting` route above runs both from the user's own install and brings back
+lettered speakers.
 
 **Automatic language detection.** `DictationTranscriber` takes a fixed locale and has no
 language-identification head. The only multilingual entry in the framework is `mul_IN`, on the module

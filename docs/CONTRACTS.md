@@ -186,6 +186,8 @@
 >     gives 819 words per 300 s; the meeting gives 61, and conditioning it moves that only to 75.
 >     **Do not build a de-noising pipeline, and never offer the user a setting that claims to fix this.**
 >     This class of recording needs a Whisper-class model, which this app deliberately does not ship.
+>     *Amended by amendment 51:* still not shipped, but an import can now be handed to one the user
+>     has installed.
 >
 > 38. **A word-count quality metric can be fooled by our own features.** Per-section transcription raised
 >     a difficult slice from 91 to 245 words while mean confidence collapsed to 0.288 with 57% of words
@@ -253,7 +255,7 @@
 > These supersede the signatures below where they conflict:
 >
 > - `Settings.biasingLimit` — default **50**, clamp `0...50`; warn in the UI above 50.
-> - `Settings.engine` — remove any `SpeechTranscriber` option. `Transcript.engine` is `"apple.dictationtranscriber"` **for live dictation only**. An import resolves its module per file, so an imported transcript may carry `"apple.speechtranscriber"` — both constants are held in `HistoryStore`.
+> - `Settings.engine` — remove any `SpeechTranscriber` option. `Transcript.engine` is `"apple.dictationtranscriber"` **for live dictation only**. An import resolves its module per file, so an imported transcript may carry `"apple.speechtranscriber"` — both constants are held in `HistoryStore` — or, through the Whisper route, `"whisperkit.large-v3+large-v2"`, which comes from `ImportQueue.Result.engineIdentifier` (amendment 51).
 > - `PermissionKind` — cases are `microphone`, `accessibility`, `inputMonitoring`, `postEvent`.
 >   **Drop `speechRecognition`**: the probe never called `SFSpeechRecognizer.requestAuthorization` and transcription
 >   worked, so it is not required.
@@ -414,6 +416,34 @@
 >     **One known edge, deliberately not papered over.** With Globe as the *dictation* key the `fn`
 >     shape is dropped rather than masked — `fn` is holding a recording open, so `fn + /` cannot also
 >     mean this — and only `⌃⌘/` fires. The row still reads as live, because it is.
+>
+> 51. **File imports go to the Whisper two-reader method when its tool is installed; live dictation
+>     never does.** Decided by the user on 2026-11-26. `Engine/MeetingMethod.swift` runs the external
+>     `transcribe-meeting` command (found in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, or
+>     named by `EDICT_MEETING_TOOL`) and reads the `transcript.json` it writes. Edict still ships no
+>     model and links no third-party code, so "zero third-party deps" and amendment 37 both stand.
+>
+>     **The rules that are not obvious from the code.** (a) The queue offers every file to this
+>     route *before* either Apple route. (b) "Not available" — switch off, tool not installed, file
+>     that cannot be inspected — returns the file to Apple's model; a failure **after the tool has
+>     started** fails the row instead, because substituting another model's transcript without
+>     saying so is the false claim amendment 45 exists to prevent. (c) Cancelling such a row must not
+>     call `SpeechEngine.cancel()`: the job never held the engine and a live dictation may. (d) The
+>     tool is never passed `--allow-download`; a missing model is a failed row with the tool's own
+>     sentence. (e) The tool's output folder holds the transcript several times over and is deleted
+>     when the run ends; its step lines name the file, so only recognised step lines leave
+>     `MeetingTool`. (f) No confidence is recorded for these words. Whisper's per-segment score is
+>     not a per-word confidence, and the tool's README records it failing to predict name errors.
+>     (g) Quit must stop the tool synchronously (`MeetingTool.stopAllRuns()` from `shutdown`):
+>     a task's cancellation does not arrive before the process exits.
+>
+>     **What the route drops.** The second reading of each disputed line, the coverage list and the
+>     Indonesian re-reading the tool can do over hand-picked ranges. Edict keeps the counts and says
+>     them in the row's warning. Speaker letters go into `Transcript.text` as "Speaker A: …"
+>     paragraphs when more than one voice was found; `TranscriptSegment` has no speaker field.
+>
+>     **Measured, 2026-11-26, M5 Pro:** see RECON, "File transcription — the Whisper route". Every
+>     accuracy figure for the method itself lives in the tool's README and was not taken here.
 
 Fixed interfaces. Every implementation agent codes against these signatures exactly.
 If you believe a signature is wrong, implement it as written and note the objection in your report —
@@ -466,6 +496,7 @@ Named exceptions, because the directory owner is the wrong one:
 | `Engine/DualPassImporter.swift` | **import** | |
 | `Engine/AudioFileImporter.swift` | **import** | |
 | `Engine/ImportQueue.swift` | **import** | |
+| `Engine/MeetingMethod.swift` | **import** | Runs an external command; amendment 51 |
 
 A test file is owned by whoever owns the source it exercises. `Tests/EdictKitTests/` has no owner of
 its own.
@@ -622,10 +653,23 @@ public final class Settings {
 > | `correctionsEnabled`, `termCaseNormalisation` | `true` |
 > | `prewarmMicrophone` | `false` |
 > | `importUsesGeneralModel` | `true` |
+> | `importUsesMeetingMethod` | `true` — a no-op without the `transcribe-meeting` tool (amendment 51) |
 > | `importDualPass` | **`false`** |
 > | `refineBeforeInsert` | `false` |
 > | `refineSelectionEnabled` / `refineSelectionChord` | `true` / `RefineChord.default` (`🌐/`) |
+> | `measureEditRate`, `spokenCommandsEnabled` | `true` |
 > | `historyLimit` | `5000` |
+> | `fitToCaret`, `restoreClipboardOnRead`, `doubleTapLock`, `escapeCancels` | `true` |
+> | `pasteLastEnabled` / `pasteLastChord` | `true` / `⌃⌥V` (`GlobalChord.pasteChoices`) |
+> | `redoEnabled` / `redoChord` | `true` / `⌃⌥L` (`GlobalChord.redoChoices`) — registered only while a second language is in force |
+> | `warnWhenMicSilent` | `true` |
+> | `quietOtherAudio` | `.off` |
+> | `microphonePriority` / `skipBuiltInMicWhenLidClosed` | `[]` (leave the system default alone) / `true` |
+> | `appAutoSend` / `sendPhraseEnabled` / `sendPhrases` | `[]` / **`false`** / `["send it", "kirim sekarang"]` |
+> | `suggestRulesFromEdits` | `true` — suggestions live in `AppModel.ruleSuggestions`, in memory only |
+> | `screenBiasing` | **`false`** |
+> | `mixedLanguageDictation` | **`false`** — the both-language reading of a dictation of 4 s or more |
+> | `appLanguageChoices`, `importRereadsSecondLanguage`, `watchFolderPath` | stored, **not yet read by anything and not shown in Settings** |
 
 `Settings` persists to `UserDefaults.standard` under the `edict.` key prefix, writing on `didSet`.
 
