@@ -340,6 +340,17 @@ struct ImportPane: View {
     /// agent starts — makes rendered sheets the only way this pane gets looked at before it ships.
     /// Never true in the app.
     var unbounded: Bool = false
+    /// True when files will go through the Whisper two-reader method: the switch is on and the tool
+    /// is installed. It decides what the panel says about speakers, which is the one promise on this
+    /// pane that differs between the two routes. Set with `whisperMethod(_:)`.
+    var whisperMethodActive: Bool = false
+
+    /// The pane with the speaker notice matched to the route files will actually take.
+    func whisperMethod(_ active: Bool) -> ImportPane {
+        var copy = self
+        copy.whisperMethodActive = active
+        return copy
+    }
 
     init(
         rows: [ImportQueueRow],
@@ -545,10 +556,20 @@ struct ImportPane: View {
     private var speakerNotice: some View {
         PanelSurface("Speakers") {
             VStack(alignment: .leading, spacing: D.space.xs) {
-                Text("Edict does not identify speakers.")
+                Text(whisperMethodActive
+                     ? "Speakers are labelled A, B, C, not named."
+                     : "Edict does not identify speakers.")
                     .typeStyle(D.type.bodyEmphasis)
                     .foregroundStyle(D.color.textPrimary)
-                Text("Apple's on-device speech framework has no way to tell one voice from "
+                // The Whisper wording is as blunt about its limits as the Apple wording is about
+                // having none: letters are not names, and the tool's own README says a turn
+                // boundary can land a few words early or late.
+                Text(whisperMethodActive
+                     ? "Files go through Whisper with two readers, which also works out who spoke "
+                       + "when. Which letter is which person is yours to decide from what they "
+                       + "say, and a change of speaker can land a few words early or late. A "
+                       + "two-hour meeting takes about forty minutes."
+                     : "Apple's on-device speech framework has no way to tell one voice from "
                      + "another, so a meeting or an interview arrives as a single block of text "
                      + "with no names and no turn breaks. If you need who said what, Edict "
                      + "cannot give you that.")
@@ -1757,6 +1778,14 @@ public enum ImportPreviewFixtures {
                 dualPassLocaleIdentifier: "en-US",
                 unbounded: true
             )),
+            // The same queue with the Whisper method available: the only thing that changes on
+            // this pane is what the Speakers panel promises.
+            sheet("pane-import-whisper", paneSize, ImportPane(
+                rows: bilingualQueue,
+                locales: sampleLocales,
+                dictationLocaleIdentifier: "en-US",
+                unbounded: true
+            ).whisperMethod(true)),
             // The picker itself. It only ever appears inside a `.popover`, which `ImageRenderer`
             // cannot open, so the popover's body is a named view and this is the real one.
             sheet("import-language-tray",

@@ -94,6 +94,7 @@ public struct SettingsWindow: View {
                 ImportSection(settings: model.settings)
                 DictionarySection(settings: model.settings, dictionary: model.dictionary)
                 LimitsSection(settings: model.settings, history: model.history)
+                EditRateSection(settings: model.settings, history: model.history)
                 PermissionsPane(model: model, showsHeading: false)
             }
         .padding(D.space.md)
@@ -774,6 +775,7 @@ private struct RefineSection: View {
                         .foregroundStyle(availabilityIsFault ? D.color.alert : D.color.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                AppToneRows(settings: settings, history: model.history)
             }
         }
         .task(id: settings.localeIdentifier) {
@@ -794,6 +796,78 @@ private struct RefineSection: View {
     private var availabilityIsFault: Bool {
         if case .unavailable = availability { return true }
         return false
+    }
+}
+
+// MARK: - Tone per app
+
+/// One row per app the user actually dictates into, with the tone clean-up uses there.
+///
+/// Built from history rather than from a list of installed apps: the apps worth a decision are the
+/// ones the user dictates into, and the history already knows them, most-used first. An app with a
+/// seeded tone that the user never dictates into has nothing to decide, so it is not listed.
+struct AppToneRows: View {
+
+    let settings: Settings
+    let history: HistoryStore
+
+    static let rowLimit = 8
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            SilkscreenLabel("Tone per app")
+            let apps = Self.apps(from: history.transcripts, choices: settings.appToneChoices)
+            if apps.isEmpty {
+                Text("Apps appear here once you have dictated into them.")
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+            }
+            ForEach(apps, id: \.bundleID) { app in
+                HStack(spacing: D.space.sm) {
+                    Text(app.name)
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(D.color.textPrimary)
+                        .frame(width: 140, alignment: .leading)
+                        .lineLimit(1)
+                    ForEach(AppTone.allCases) { tone in
+                        TapeButton(
+                            role: .neutral,
+                            isLatched: settings.tone(for: app.bundleID) == tone,
+                            action: { settings.appToneChoices[app.bundleID] = tone }
+                        ) {
+                            Text(tone.label)
+                        }
+                        .accessibilityLabel("\(app.name): \(tone.label)")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            Text("Formal tidies register for email — in Indonesian, saya and Anda for aku and kamu. "
+                 + "Casual keeps chat as spoken. Verbatim never rewrites, even with clean-up on; "
+                 + "terminals and code editors start there. Tone only applies while clean-up is on, "
+                 + "and it never translates.")
+                .typeStyle(D.type.explain)
+                .foregroundStyle(D.color.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(!settings.refineBeforeInsert)
+        .opacity(settings.refineBeforeInsert ? 1 : D.opacity.disabled)
+    }
+
+    /// Apps from history, most dictations first, plus any app the user has chosen a tone for.
+    static func apps(from transcripts: [Transcript], choices: [String: AppTone]) -> [(bundleID: String, name: String)] {
+        var counts: [String: (name: String, count: Int)] = [:]
+        for t in transcripts where !t.isImported {
+            guard let id = t.targetBundleID else { continue }
+            counts[id, default: (t.targetAppName ?? id, 0)].count += 1
+        }
+        var ordered = counts.sorted { ($0.value.count, $1.key) > ($1.value.count, $0.key) }
+            .prefix(rowLimit)
+            .map { (bundleID: $0.key, name: $0.value.name) }
+        for id in choices.keys.sorted() where !ordered.contains(where: { $0.bundleID == id }) {
+            ordered.append((bundleID: id, name: counts[id]?.name ?? id))
+        }
+        return ordered
     }
 }
 
@@ -824,6 +898,17 @@ private struct RefineSelectionSection: View {
                     caption: "Select text in any app, press the keys shown below, and pick "
                            + "CLEAN UP, BULLETS or SUMMARY. The selection is replaced in place."
                 )
+                RockerSwitch(
+                    "Spoken commands",
+                    isOn: Binding(
+                        get: { settings.spokenCommandsEnabled },
+                        set: { settings.spokenCommandsEnabled = $0 }
+                    ),
+                    caption: "Adds key 4, SAY: hold \(settings.hotkey.glyph) and say what to do — "
+                           + "\u{201C}make it shorter\u{201D}, \u{201C}terjemahkan ke bahasa Inggris\u{201D}."
+                )
+                .disabled(!settings.refineSelectionEnabled)
+                .opacity(settings.refineSelectionEnabled ? 1 : D.opacity.disabled)
 
                 gesture
                     .disabled(!settings.refineSelectionEnabled)
@@ -950,24 +1035,50 @@ private struct RefineSelectionSection: View {
     /// rather than hedged.
     private var caveat: String {
         """
-        Edict reads the selection through Accessibility where the app allows it and with a copy         where it does not, and it restores your clipboard afterwards. If it cannot prove the         replacement landed, it leaves the refined text on your clipboard and says so rather than         writing twice. While the three keys are showing, Edict does swallow 1, 2, 3 and Esc —         otherwise pressing 1 would type a 1 over the selection it is about to replace. Nothing is         recorded in the log: this is text you already had.
+        Edict reads the selection through Accessibility where the app allows it and with a copy where it does not, and it restores your clipboard afterwards. If it cannot prove the replacement landed, it leaves the refined text on your clipboard and says so rather than writing twice. While the keys are showing, Edict does swallow 1 to 4 and Esc — otherwise pressing 1 would type a 1 over the selection it is about to replace. Nothing is recorded in the log: this is text you already had.
         """
     }
 }
 
 // MARK: - Import
 
-/// The one real choice file transcription has: which of Apple's two models runs it.
+/// The two real choices file transcription has: whether Whisper runs it at all, and which of Apple's
+/// two models runs it when Whisper does not.
 ///
-/// Worth a switch rather than a constant because the trade cuts both ways, and worth *saying* rather
-/// than hiding, because the losing side of the trade is the dictionary the user has been curating.
-private struct ImportSection: View {
+/// Worth switches rather than constants because each trade cuts both ways, and worth *saying* rather
+/// than hiding: Whisper costs minutes, and the losing side of the Apple trade is the dictionary the
+/// user has been curating.
+// Internal rather than private so the render harness can rasterise it on its own
+// (`MeetingMethodTests.renderWhisperSheets`); nothing outside this file uses it in the app.
+struct ImportSection: View {
 
     let settings: Settings
+
+    /// Looked up when the pane is drawn, not at launch: the tool can be installed while Edict runs.
+    private var whisperToolInstalled: Bool { MeetingTool.locate() != nil }
 
     var body: some View {
         PanelSurface("Import") {
             VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch(
+                    "Use Whisper with two readers for files",
+                    isOn: Binding(
+                        get: { settings.importUsesMeetingMethod },
+                        set: { settings.importUsesMeetingMethod = $0 }
+                    ),
+                    caption: "Measured on a 2 h 19 min meeting: about 42 minutes, "
+                           + "where Apple's model takes under 3."
+                )
+                Text(whisperToolInstalled
+                     ? "Two Whisper models each read the recording in short pieces and are compared, "
+                       + "so words one of them drops or invents get caught, and speakers are "
+                       + "labelled A, B, C. It reads meetings and distant voices that Apple's models "
+                       + "return almost nothing for. Dictation is not affected."
+                     : "The transcribe-meeting tool is not installed on this Mac, so files use "
+                       + "Apple's model whatever this switch says.")
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 RockerSwitch(
                     "Use the transcription model for files",
                     isOn: Binding(
@@ -986,8 +1097,8 @@ private struct ImportSection: View {
                     .typeStyle(D.type.explain)
                     .foregroundStyle(D.color.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Edict does not identify speakers, whichever model runs. Apple's framework has "
-                     + "no way to tell one voice from another.")
+                Text("Apple's models do not identify speakers, whichever of the two runs. Only the "
+                     + "Whisper method above does.")
                     .typeStyle(D.type.explain)
                     .foregroundStyle(D.color.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1094,6 +1205,67 @@ private struct LimitsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+// MARK: - Edit rate
+
+/// How often a dictation is sent exactly as Edict inserted it.
+///
+/// **Coverage is printed next to the rate, always.** Some apps expose no readable text, and those
+/// dictations are left out of the rate rather than counted as successes — so a rate on its own would
+/// overstate how much was actually measured.
+private struct EditRateSection: View {
+
+    let settings: Settings
+    let history: HistoryStore
+
+    var body: some View {
+        PanelSurface("Edit rate") {
+            VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch(
+                    "Measure edits after inserting",
+                    isOn: Binding(get: { settings.measureEditRate },
+                                  set: { settings.measureEditRate = $0 }),
+                    caption: "Reads the field a few times in the 20 seconds after each dictation. "
+                           + "Keeps only whether it changed — never the text."
+                )
+                let week = EditRateReport.summarise(history.transcripts, since: Self.daysAgo(7))
+                let month = EditRateReport.summarise(history.transcripts, since: Self.daysAgo(30))
+                Text(Self.line("Last 7 days", week.overall))
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textPrimary)
+                Text(Self.line("Last 30 days", month.overall))
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textPrimary)
+                ForEach(Array(month.byApp.prefix(5)), id: \.name) { entry in
+                    Text(Self.line("  " + entry.name, entry.rate))
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(D.color.textSecondary)
+                }
+                Text("Zero-edit means the dictation was still in the field word for word the last time "
+                     + "it could be seen — including a message sent straight away. Apps whose text "
+                     + "cannot be read are left out of the rate, not counted as successes.")
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    static func daysAgo(_ days: Int) -> Date {
+        Date().addingTimeInterval(-Double(days) * 86_400)
+    }
+
+    /// "Last 7 days — 84 % sent unedited (21 of 25 measured, 25 of 31 dictations measurable)".
+    static func line(_ label: String, _ rate: EditRate) -> String {
+        guard let value = rate.rate else {
+            return rate.total == 0
+                ? "\(label) — no dictations measured yet"
+                : "\(label) — none measurable (\(rate.total) dictation\(rate.total == 1 ? "" : "s"))"
+        }
+        return "\(label) — \(Int((value * 100).rounded())) % sent unedited "
+            + "(\(rate.zeroEdit) of \(rate.measured) measured, \(rate.measured) of \(rate.total) measurable)"
     }
 }
 

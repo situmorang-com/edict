@@ -25,6 +25,10 @@ struct EntryDraft: Identifiable, Hashable {
     /// nil for a new entry.
     var existing: DictionaryEntry?
     var isCorrection: Bool
+    /// A whole-utterance voice shortcut. Takes precedence over `isCorrection` when set.
+    var isSnippet = false
+    var trigger: String = ""
+    var expansion: String = ""
     var term: String = ""
     var heard: String = ""
     var write: String = ""
@@ -51,18 +55,42 @@ struct EntryDraft: Identifiable, Hashable {
             self.isCorrection = true
             self.heard = heard
             self.write = write
+        case .snippet(let trigger, let expansion):
+            self.isCorrection = false
+            self.isSnippet = true
+            self.trigger = trigger
+            self.expansion = expansion
+        }
+    }
+
+    /// Which of the three kinds the sheet is editing.
+    enum Mode: Hashable { case term, correction, snippet }
+
+    var mode: Mode {
+        get { isSnippet ? .snippet : (isCorrection ? .correction : .term) }
+        set {
+            isSnippet = newValue == .snippet
+            isCorrection = newValue == .correction
         }
     }
 
     /// The kind the draft would save as, so `assessRisk` can be asked *before* saving.
     var kind: DictionaryEntry.Kind {
-        isCorrection
+        if isSnippet {
+            return .snippet(trigger: trigger.trimmingCharacters(in: .whitespacesAndNewlines),
+                            expansion: expansion.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return isCorrection
             ? .correction(heard: heard.trimmingCharacters(in: .whitespacesAndNewlines),
                           write: write.trimmingCharacters(in: .whitespacesAndNewlines))
             : .term(term.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     var isSavable: Bool {
+        if isSnippet {
+            return !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         if isCorrection {
             return !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !write.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -287,7 +315,7 @@ private struct DictionaryRow: View {
 
     var body: some View {
         HStack(spacing: D.space.sm) {
-            Text(entry.isCorrection ? "Cor" : "Trm")
+            Text(entry.isSnippet ? "Snp" : (entry.isCorrection ? "Cor" : "Trm"))
                 .typeStyle(D.type.silkscreenTiny)
                 .foregroundStyle(secondaryInk)
                 .frame(width: C.colKind, alignment: .leading)
@@ -388,6 +416,9 @@ private struct DictionaryRow: View {
     private var spokenLabel: String {
         let state = entry.enabled ? "" : ", disabled"
         let hits = entry.hitCount == 1 ? "1 hit" : "\(entry.hitCount) hits"
+        if entry.isSnippet {
+            return "Snippet, saying \(entry.displayTerm) inserts saved text, \(hits)\(state)"
+        }
         if let replacement = entry.displayReplacement {
             return "Correction, \(entry.displayTerm) becomes \(replacement), \(hits)\(state)"
         }
@@ -448,13 +479,12 @@ struct DictionaryEntrySheet: View {
         VStack(alignment: .leading, spacing: D.space.labelGap) {
             SilkscreenLabel("Kind", weight: .tiny).silkscreenDecorative()
             HStack(spacing: D.space.sm) {
-                kindKey("Term", isCorrection: false)
-                kindKey("Correction", isCorrection: true)
+                kindKey("Term", mode: .term)
+                kindKey("Correction", mode: .correction)
+                kindKey("Snippet", mode: .snippet)
                 Spacer(minLength: 0)
             }
-            Text(draft.isCorrection
-                 ? "When Edict hears the first phrase, it writes the second. Always, exactly."
-                 : "Fed to the speech model as a hint so it hears the word correctly in the first place.")
+            Text(kindExplanation)
                 .typeStyle(D.type.explain)
                 .foregroundStyle(D.color.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -463,18 +493,33 @@ struct DictionaryEntrySheet: View {
         .accessibilityLabel("Kind")
     }
 
-    private func kindKey(_ legend: String, isCorrection: Bool) -> some View {
-        TapeButton(legend, isLatched: draft.isCorrection == isCorrection) {
-            draft.isCorrection = isCorrection
+    private var kindExplanation: String {
+        switch draft.mode {
+        case .term:
+            "Fed to the speech model as a hint so it hears the word correctly in the first place."
+        case .correction:
+            "When Edict hears the first phrase, it writes the second. Always, exactly."
+        case .snippet:
+            "When the whole dictation is the trigger, Edict inserts the saved text instead — exactly as "
+                + "saved, never cleaned up. Said inside a sentence, the trigger stays as words."
         }
-        .accessibilityAddTraits(draft.isCorrection == isCorrection ? .isSelected : [])
+    }
+
+    private func kindKey(_ legend: String, mode: EntryDraft.Mode) -> some View {
+        TapeButton(legend, isLatched: draft.mode == mode) {
+            draft.mode = mode
+        }
+        .accessibilityAddTraits(draft.mode == mode ? .isSelected : [])
     }
 
     // MARK: Fields
 
     @ViewBuilder
     private var fields: some View {
-        if draft.isCorrection {
+        if draft.isSnippet {
+            FieldWell(legend: "Trigger", text: $draft.trigger)
+            FieldWell(legend: "Inserts", text: $draft.expansion, multiline: true)
+        } else if draft.isCorrection {
             FieldWell(legend: "Heard", text: $draft.heard)
             FieldWell(legend: "Writes", text: $draft.write)
         } else {
@@ -563,6 +608,8 @@ private struct FieldWell: View {
 
     let legend: String
     @Binding var text: String
+    /// Grows to several lines, for a snippet's expansion — a sign-off or a template.
+    var multiline = false
 
     @FocusState private var isFocused: Bool
 
@@ -571,7 +618,8 @@ private struct FieldWell: View {
             SilkscreenLabel(legend, weight: .tiny)
                 .silkscreenDecorative()
             RecessedWell(fill: .list, inset: 0) {
-                TextField("", text: $text)
+                TextField("", text: $text, axis: multiline ? .vertical : .horizontal)
+                    .lineLimit(multiline ? 2...8 : 1...1)
                     .textFieldStyle(.plain)
                     // Without this the system paints its blue ring inside the machined channel.
                     .focusEffectDisabled()

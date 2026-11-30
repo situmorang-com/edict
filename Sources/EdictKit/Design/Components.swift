@@ -2168,6 +2168,10 @@ public struct StatusReadout: View {
         case ready
         case armed
         case listening
+        /// Recording with no key held: locked on by a double tap, until the key is pressed again.
+        /// Its own word rather than `listening`, because what the user needs to know is different
+        /// — letting go will not stop it.
+        case locked
         case transcribing
         /// The on-device language model is cleaning a dictation up before it is inserted. Seconds,
         /// not milliseconds — measured 1.0 s warm and 2.9 s cold — which is why it is its own word
@@ -2248,7 +2252,7 @@ public struct StatusReadout: View {
 
     private var isLitTellTale: Bool {
         switch condition {
-        case .ready, .listening, .transcribing, .refining, .injecting, .downloading: true
+        case .ready, .listening, .locked, .transcribing, .refining, .injecting, .downloading: true
         case .armed, .fault, .needsPermission: false
         }
     }
@@ -2317,6 +2321,7 @@ public struct StatusReadout: View {
         case .ready: "Ready"
         case .armed: "Armed"
         case .listening: "Listening"
+        case .locked: "Locked on"
         case .transcribing: "Transcribing"
         case .refining: "Refining"
         case .injecting: "Inserting"

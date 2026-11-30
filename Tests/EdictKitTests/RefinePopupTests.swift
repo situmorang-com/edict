@@ -278,8 +278,10 @@ struct RefinePopupTests {
         // The keypad is a genuinely different physical key with the same numeral printed on it.
         #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_Keypad1), rawFlags: 0) == .digit(1))
         #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_Keypad3), rawFlags: 0) == .digit(3))
+        // 4 is the speak key, captured only when offered — see `RefineGestureController.isPopupKey`.
+        #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_4), rawFlags: 0) == .digit(4))
         // Everything else is somebody else's keystroke.
-        #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_4), rawFlags: 0) == nil)
+        #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_5), rawFlags: 0) == nil)
         #expect(RefinePopupKey.key(keyCode: Int64(kVK_Return), rawFlags: 0) == nil)
         #expect(RefinePopupKey.key(keyCode: Int64(kVK_ANSI_A), rawFlags: 0) == nil)
     }

@@ -72,6 +72,34 @@ public final class DictationController {
     /// digits), the shared refiner, and the injector behind `selectionBridge`.
     private let refineGesture: RefineGestureController
 
+    /// Watches each inserted dictation briefly to learn whether it was sent as inserted. Only the
+    /// verdict is kept. See `EditWatcher` and `Settings.measureEditRate`.
+    private let editWatcher: EditWatcher
+
+    /// The chords that work from any app: paste the last transcript, redo in the other language,
+    /// start or stop a meeting recording. See `GlobalShortcuts` for why these are hot keys and the
+    /// dictation key is a tap.
+    private let shortcuts = GlobalShortcuts()
+
+    /// Keeps the Mac's input device on the first connected microphone of the user's list. Does
+    /// nothing with an empty list, which is the default.
+    private lazy var microphones = MicrophonePriorityKeeper(settings: settings) { [weak self] in
+        self?.utterance != nil
+    }
+
+    /// Lowers or mutes other audio for the length of a recording. Off by default.
+    private let quieter = OutputQuieter()
+
+    /// The last dictation that reached another app, with its audio — in memory only — so it can be
+    /// read again in the other language. `nil` until there is one, and after anything that makes a
+    /// redo meaningless. See `UtteranceAudio` for why this exists and what it does not keep.
+    private var lastDictation: LastDictation?
+    private var redoTask: Task<Void, Never>?
+
+    /// Set while the refine popup is listening for a spoken command. The next completed utterance is
+    /// handed here as text instead of being typed into the user's app. See `listenForInstruction`.
+    private var instructionWaiter: CheckedContinuation<String?, Never>?
+
     /// Handed to the views so `LevelMeter` can poll `levelSnapshot` synchronously at 60 Hz without
     /// an actor hop. That property is `nonisolated` and `Mutex`-backed precisely for this.
     public var levelSource: any LevelSource { capture }
@@ -124,6 +152,9 @@ public final class DictationController {
     /// separately from the setting for the same reason as `appliedAlternateModifier`: a change to it
     /// is a rebind even when the dictation key has not moved.
     private var appliedRefineChord: RefineChord?
+    /// Whether the monitor is currently watching for the double tap. Part of the binding, like the
+    /// two above: turning it off has to reach a running monitor.
+    private var appliedLock = false
     private var appliedLocale: String?
     /// The secondary identifier the engine currently holds a reservation for, or `nil` when the
     /// shortcut is off or its locale could not be prepared.
@@ -157,6 +188,14 @@ public final class DictationController {
     /// commits rather than discards, because by then the user has certainly spoken.
     private static let maxUtteranceDuration: Duration = .seconds(180)
 
+    /// The ceiling for a recording locked on with a double tap.
+    ///
+    /// Longer, because nothing is being held: three minutes is far past any press-and-hold, and well
+    /// inside a hands-free dictation of a long message. Ten is still a ceiling — a recording locked
+    /// on by accident must not run until the lid is shut — and, like the one above, it commits
+    /// rather than discards.
+    private static let maxLockedDuration: Duration = .seconds(600)
+
     /// Edict's own bundle id. Injecting into ourselves would type the transcript into the history
     /// search field.
     private static let ownBundleID = Bundle.main.bundleIdentifier ?? "com.edict.app"
@@ -168,8 +207,10 @@ public final class DictationController {
         dictionary: DictionaryStore = .shared,
         history: HistoryStore = .shared,
         permissions: Permissions = .shared,
-        refiner: TextRefiner = TextRefiner()
+        refiner: TextRefiner = TextRefiner(),
+        editWatcher: EditWatcher? = nil
     ) {
+        self.editWatcher = editWatcher ?? EditWatcher()
         self.settings = settings
         self.dictionary = dictionary
         self.history = history
@@ -186,6 +227,7 @@ public final class DictationController {
             capture: hotkey,
             settings: settings
         )
+        refineGesture.instructionListener = self
     }
 
     func attach(model: AppModel) {
@@ -225,6 +267,10 @@ public final class DictationController {
         observeSettings()
 
         startHotkey()
+        configureShortcuts()
+        // Before anything can record: a crash mid-recording may have left the output lowered.
+        quieter.recoverIfNeeded()
+        microphones.start()
 
         // Everything below is optimisation. It runs after this method returns, at background
         // priority, so the first window paints on the frame it was going to paint on anyway.
@@ -391,6 +437,10 @@ public final class DictationController {
         hotkeyGesturesTask?.cancel()
         hotkeyCapturedKeysTask?.cancel()
         permissionsTask?.cancel()
+        editWatcher.cancelAll()
+        quieter.restore()
+        microphones.stop()
+        shortcuts.unregisterAll()
         hotkey.stop()
         dictionary.stopWatchingFile()
         // Fire-and-forget: the process is going away, and a synchronous wait on an actor from
@@ -411,11 +461,13 @@ public final class DictationController {
         let key = settings.hotkey
         let alternate = alternateModifier
         let refine = settings.effectiveRefineChord
+        let lock = settings.effectiveDoubleTapLock
         do {
-            try hotkey.start(key: key, alternate: alternate, refine: refine)
+            try hotkey.start(key: key, alternate: alternate, refine: refine, lock: lock)
             appliedHotkey = key
             appliedAlternateModifier = alternate
             appliedRefineChord = refine
+            appliedLock = lock
             model?.apply(hotkeyLive: true)
             Log.hotkey.info("monitor live on \(key.rawValue, privacy: .public)")
         } catch {
@@ -454,7 +506,13 @@ public final class DictationController {
             for await gesture in gestures {
                 guard let self else { return }
                 switch gesture {
-                case .refinePopup: self.refineGesture.gestureFired()
+                case .refinePopup:
+                    self.refineGesture.gestureFired()
+                case .recordingLocked:
+                    self.recordingLocked()
+                case .cancelRecording:
+                    // Escape, swallowed by the monitor for the length of the recording.
+                    self.cancel()
                 }
             }
         }
@@ -534,9 +592,10 @@ public final class DictationController {
     /// idempotent, so a settle that agrees with the provisional reading redraws nothing.
     private func settleLocale(alternate: Bool) {
         guard let unit = utterance, unit.decision == nil else { return }
-        let decision = resolveLocale(alternate: alternate, announce: true)
+        let decision = resolveLocale(alternate: alternate, target: unit.target, origin: unit.origin, announce: true)
         unit.settle(decision)
-        model?.apply(activeLocale: decision.localeIdentifier, isSecondary: decision.isSecondary)
+        model?.apply(activeLocale: decision.localeIdentifier, isSecondary: decision.isSecondary,
+                     reason: decision.reason)
     }
 
     /// "Was the modifier held?" → which of the engine's two prepared languages.
@@ -544,26 +603,59 @@ public final class DictationController {
     /// Requests the secondary only if the shortcut is on AND the engine actually holds a reservation
     /// for the language. A missing reservation makes the modifier inert for this press, which is
     /// right: the alternative is throwing on a gesture the user cannot un-learn.
+    ///
+    /// An app can be set to *start* in the second language (`Settings.language(for:)`). There the
+    /// modifier means "the other one", exactly as it does everywhere else — the rule the user
+    /// already knows is unchanged, only what it switches from.
     /// - Parameter announce: log the "modifier held but the language is not prepared" case. Only the
     ///   call that produces the *decision* announces it; the provisional reading at key-down does not,
     ///   because it is resolved again a few hundred milliseconds later and may well change.
-    private func resolveLocale(alternate: Bool, announce: Bool) -> LocaleDecision {
-        let wantsSecondary = alternate && settings.effectiveSecondaryLocaleIdentifier != nil
+    private func resolveLocale(
+        alternate: Bool,
+        target: InjectionTarget?,
+        origin: Origin,
+        announce: Bool
+    ) -> LocaleDecision {
+        let hasSecondary = settings.effectiveSecondaryLocaleIdentifier != nil
+        // Only for dictation into another app. Edict's own window has no profile.
+        let appLanguage: AppLanguage = origin == .hotkey ? settings.language(for: target?.bundleID) : .primary
+        let wantsSecondary = Self.wantsSecondary(
+            alternate: alternate, appLanguage: appLanguage, hasSecondary: hasSecondary
+        )
         let useSecondary = wantsSecondary && appliedSecondaryLocale != nil
         if announce, wantsSecondary, !useSecondary {
             Log.engine.error("""
-                the language modifier was held but \
+                the second language was asked for but \
                 \(self.settings.secondaryLocaleIdentifier, privacy: .public) is not prepared; \
                 dictating in \(self.settings.localeIdentifier, privacy: .public)
                 """)
         }
+        let identifier = useSecondary
+            ? (appliedSecondaryLocale ?? settings.localeIdentifier)
+            : settings.localeIdentifier
+        // The reason is only worth a line when the app's rule had a say. A language chosen by the
+        // modifier alone is already what the tag shows and what the user just did.
+        var reason: String?
+        if appLanguage == .secondary, hasSecondary, appliedSecondaryLocale != nil {
+            let language = Locale.current.localizedString(forIdentifier: identifier) ?? identifier
+            let app = target?.appName ?? "this app"
+            reason = alternate
+                ? "\(language), \(settings.secondaryLocaleModifier.glyph) held"
+                : "\(language) in \(app)"
+        }
         return LocaleDecision(
-            localeIdentifier: useSecondary
-                ? (appliedSecondaryLocale ?? settings.localeIdentifier)
-                : settings.localeIdentifier,
+            localeIdentifier: identifier,
             engineLocale: useSecondary ? .secondary : .primary,
-            isSecondary: useSecondary
+            isSecondary: useSecondary,
+            reason: reason
         )
+    }
+
+    /// The whole per-app language rule, as a truth table a test can read: the modifier flips
+    /// whatever the app starts in, and with no second language there is nothing to flip to.
+    static func wantsSecondary(alternate: Bool, appLanguage: AppLanguage, hasSecondary: Bool) -> Bool {
+        guard hasSecondary else { return false }
+        return alternate != (appLanguage == .secondary)
     }
 
     private func handle(_ diagnostic: HotkeyDiagnostic) {
@@ -618,6 +710,14 @@ public final class DictationController {
             _ = settings.secondaryLocaleModifier
             _ = settings.refineSelectionEnabled
             _ = settings.refineSelectionChord
+            _ = settings.doubleTapLock
+            _ = settings.pushToTalk
+            _ = settings.pasteLastEnabled
+            _ = settings.pasteLastChord
+            _ = settings.redoEnabled
+            _ = settings.redoChord
+            _ = settings.microphonePriority
+            _ = settings.skipBuiltInMicWhenLidClosed
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -634,16 +734,19 @@ public final class DictationController {
         // either setting moving — switching the dictation key to Globe refuses a `fn`-qualified
         // chord — so it is compared as a resolved value rather than as a raw preference.
         let refine = settings.effectiveRefineChord
+        let lock = settings.effectiveDoubleTapLock
         if settings.hotkey != appliedHotkey
             || alternateModifier != appliedAlternateModifier
-            || refine != appliedRefineChord {
+            || refine != appliedRefineChord
+            || lock != appliedLock {
             let key = settings.hotkey
             let alternate = alternateModifier
             appliedHotkey = key
             appliedAlternateModifier = alternate
             appliedRefineChord = refine
+            appliedLock = lock
             if hotkey.isRunning {
-                hotkey.update(key: key, alternate: alternate, refine: refine)
+                hotkey.update(key: key, alternate: alternate, refine: refine, lock: lock)
                 Log.hotkey.info("""
                     rebound to \(key.rawValue, privacy: .public) \
                     + \(alternate?.rawValue ?? "none", privacy: .public) \
@@ -653,6 +756,9 @@ public final class DictationController {
                 startHotkey()
             }
         }
+
+        configureShortcuts()
+        microphones.apply()
 
         if settings.localeIdentifier != appliedLocale {
             let locale = settings.localeIdentifier
@@ -728,6 +834,9 @@ public final class DictationController {
         let corrector = settings.correctionsEnabled
             ? dictionary.corrector(includeTermCaseNormalisation: settings.termCaseNormalisation)
             : Corrector(rules: [])
+        // Frozen at key-down for the same reason as the corrector. Independent of the corrections
+        // switch: a snippet is a shortcut the user typed in on purpose, not a guess about mishearing.
+        let snippets = dictionary.snippetMatcher()
 
         let target = origin == .app
             ? InjectionTarget(bundleID: Self.ownBundleID, appName: "Edict")
@@ -737,18 +846,40 @@ public final class DictationController {
         // The provisional reading, which exists only so the HUD has something to draw immediately.
         // The real decision arrives on `.alternateSettled` up to `HotkeyMonitor.alternateWindow`
         // later, and `run(_:)` will not build an analyzer until it has.
-        let provisional = resolveLocale(alternate: alternate, announce: false)
+        let provisional = resolveLocale(alternate: alternate, target: target, origin: origin, announce: false)
+
+        // Names on screen, read off the main actor while the microphone is opening. Opt-in, and only
+        // for dictation into another app — Edict's own window has nothing on it to learn from.
+        var screenTerms: Task<[String], Never>?
+        if settings.screenBiasing, origin == .hotkey, settings.effectiveBiasingLimit > 0 {
+            let own = biasing
+            screenTerms = Task.detached(priority: .userInitiated) {
+                guard let text = ScreenReader.focusedWindowText() else { return [] }
+                return ScreenTerms.extract(from: text, excluding: own)
+            }
+        }
 
         let unit = Utterance(
             origin: origin,
             target: target,
             biasing: biasing,
             corrector: corrector,
+            snippets: snippets,
             captureFormat: analyzerFormat,
             provisional: provisional,
-            droppedBaseline: capture.statsSnapshot.dropped
+            droppedBaseline: capture.statsSnapshot.dropped,
+            isInstruction: instructionWaiter != nil && origin == .hotkey,
+            protectedWords: settings.fitToCaret ? dictionary.capitalisedFirstWords() : [],
+            // Independent of the biasing switch: a term said in a dictation has to survive a
+            // clean-up whether or not the engine was told about it.
+            dictionaryTerms: dictionary.biasingStrings(limit: Settings.biasingLimitRange.upperBound),
+            screenTerms: screenTerms
         )
         utterance = unit
+        if origin == .hotkey, settings.redoEnabled || settings.mixedLanguageDictation,
+           settings.effectiveSecondaryLocaleIdentifier != nil {
+            unit.audio = UtteranceAudio()
+        }
 
         // Two reasons the decision is closed here and now rather than waited for:
         //
@@ -757,8 +888,14 @@ public final class DictationController {
         // * Deferral is unsafe. The two prepared languages disagree on their analyzer format, so the
         //   converter cannot be configured before the language is known and the old arm-time
         //   contract is the only correct one. See `localeDecisionDeferrable`.
+        // Escape discards this recording from any app, and is swallowed only until it ends.
+        hotkey.setRecordingEscape(settings.escapeCancels)
+        // Before the microphone opens, so what is playing does not bleed into the first words.
+        quieter.quiet(settings.quietOtherAudio)
+
         model?.clearLiveText()
-        model?.apply(activeLocale: provisional.localeIdentifier, isSecondary: provisional.isSecondary)
+        model?.apply(activeLocale: provisional.localeIdentifier, isSecondary: provisional.isSecondary,
+                     reason: provisional.reason)
         model?.apply(phase: .arming)
         if origin != .hotkey || !localeDecisionDeferrable {
             settleLocale(alternate: alternate)
@@ -775,6 +912,9 @@ public final class DictationController {
         guard let unit = utterance, !unit.stopRequested, !unit.cancelRequested else { return }
         unit.stopRequested = true
         toggleLatched = false
+        // A no-op when this stop came from the key itself. For the Stop button and the duration
+        // ceiling it is what stops the monitor believing a recording is still locked on.
+        hotkey.releaseLock()
         // Normally a no-op: `HotkeyMonitor` emits `.alternateSettled` before `.released` on the same
         // stream, handled by the same task, so the decision is already made by the time a key release
         // reaches here. This is for the paths that never go through a release — the duration
@@ -797,6 +937,7 @@ public final class DictationController {
         guard let unit = utterance else { return }
         unit.cancelRequested = true
         toggleLatched = false
+        hotkey.releaseLock()
         // Same reason as in `end()`, and it matters more here: Esc must be able to tear an utterance
         // down even when it is parked waiting for a decision.
         fallBackToProvisionalIfUndecided(unit, why: "cancel")
@@ -813,7 +954,8 @@ public final class DictationController {
             """)
         unit.settle(unit.provisional)
         model?.apply(activeLocale: unit.provisional.localeIdentifier,
-                     isSecondary: unit.provisional.isSecondary)
+                     isSecondary: unit.provisional.isSecondary,
+                     reason: unit.provisional.reason)
     }
 
     // MARK: - The sequence
@@ -823,12 +965,12 @@ public final class DictationController {
         var audioStarted = false
         var session: (any TranscriptionSession)?
         var watchdog: Task<Void, Never>?
+        var healthWatch: Task<Void, Never>?
+        defer { healthWatch?.cancel() }
 
         let openedAt = Date()
 
         do {
-            await engine.setBiasing(unit.biasing)
-
             // ── Capture first, analyzer second. This ordering IS the fix. ───────────────────────
             //
             // The microphone opens here, before the language is known, and the buffers pile up in
@@ -847,15 +989,21 @@ public final class DictationController {
             //   dropped the first half-second of the second sentence. Now it is captured.
             let stream = try await capture.start(targetFormat: unit.captureFormat ?? analyzerFormat)
             audioStarted = true
-            // `.listening` the moment the microphone is live, which is now *earlier* than before
-            // rather than later: the HUD must not claim to be arming while audio is being recorded.
-            model?.apply(phase: .listening)
+            // `.listening` when the first buffer arrives, not when the engine says it started.
+            // Those are 100–400 ms apart on a built-in microphone and longer on Bluetooth, and a
+            // HUD that says "listening" across that gap is telling the user to speak into nothing.
+            healthWatch = watchMicrophone(unit, openedAt: openedAt)
 
             // Started from the moment audio starts flowing, not from the moment the analyzer exists,
             // so the ceiling covers the whole recording however long the decision took.
             watchdog = Task { [weak self] in
                 try? await Task.sleep(for: Self.maxUtteranceDuration)
                 guard !Task.isCancelled else { return }
+                if unit.locked {
+                    // Read here rather than at the start: the lock engages after this task exists.
+                    try? await Task.sleep(for: Self.maxLockedDuration - Self.maxUtteranceDuration)
+                    guard !Task.isCancelled else { return }
+                }
                 Log.engine.error("utterance exceeded the maximum duration; forcing a stop")
                 self?.end()
             }
@@ -881,6 +1029,18 @@ public final class DictationController {
             let sink = LiveTextRelay { [weak self] committed, volatile in
                 self?.model?.apply(committed: committed, volatile: volatile)
             }
+            // Staged here, immediately before the analyzer it is for (RECON §2: context reaches the
+            // engine only through `SpeechAnalyzer.init`). It used to be the first line of this
+            // method; it moved so the names read from the screen can be in it, and they have had the
+            // whole language window to arrive in.
+            var biasing = unit.biasing
+            if let screen = await unit.screenTerms?.value, !screen.isEmpty {
+                biasing = ScreenTerms.merge(own: unit.biasing, screen: screen, limit: settings.effectiveBiasingLimit)
+                // Counts only. What is on the user's screen is not Edict's to write down.
+                Log.engine.info("screen biasing: \(screen.count, privacy: .public) names borrowed for this utterance")
+            }
+            await engine.setBiasing(biasing)
+
             // Throws rather than falling back if the secondary language's assets are missing. That is
             // the whole point: an English model handed Indonesian speech does not fail, it returns
             // confident English nonsense and the injection ladder types it into the user's document.
@@ -900,6 +1060,7 @@ public final class DictationController {
 
             for await input in stream {
                 if unit.cancelRequested { break }
+                unit.audio?.append(input)
                 started.feed(input)
             }
             watchdog?.cancel()
@@ -920,6 +1081,8 @@ public final class DictationController {
             // listening" impression RECON §22 warns about.
             await capture.stop()
             audioStarted = false
+            // The recording is over; whatever was playing comes back now, not after the paste.
+            quieter.restore()
 
             await complete(unit, outcome: outcome)
 
@@ -944,7 +1107,7 @@ public final class DictationController {
                 localeIdentifier: unit.decision?.localeIdentifier ?? unit.provisional.localeIdentifier,
                 dropped: max(0, capture.statsSnapshot.dropped - unit.droppedBaseline)
             )
-            utterance = nil
+            closeUtterance()
             model?.apply(phase: .error(message))
             playFeedback(.fault)
         }
@@ -1035,9 +1198,62 @@ public final class DictationController {
 
     private func finishCancelled(_ unit: Utterance) {
         guard utterance === unit else { return }
-        utterance = nil
+        closeUtterance()
         model?.clearLiveText()
         model?.apply(phase: .idle)
+    }
+
+    /// Follow the microphone for the length of one recording: move the phase to `.listening` on
+    /// the first buffer, and say so if none arrives or all of them are silence.
+    ///
+    /// Polls the capture layer's own counters rather than hooking the tap: they are already
+    /// lock-guarded and `nonisolated`, and a 25 ms poll against a tap that fires every 100–400 ms
+    /// loses nothing. Ends itself when the key comes up — after that the HUD is about the
+    /// transcript, and a warning about a microphone that has just been closed is noise.
+    private func watchMicrophone(_ unit: Utterance, openedAt: Date) -> Task<Void, Never> {
+        model?.apply(microphoneHealth: .opening)
+        return Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(25))
+                guard let self, self.utterance === unit, !unit.stopRequested, !unit.cancelRequested else { return }
+                let stats = self.capture.statsSnapshot
+                let health = MicrophoneHealth.assess(
+                    tapBuffers: stats.tapBuffers,
+                    maxPeakDBFS: stats.maxPeakDBFS,
+                    elapsed: -openedAt.timeIntervalSinceNow
+                )
+                if stats.tapBuffers > 0, self.model?.phase == .arming {
+                    self.model?.apply(phase: .listening)
+                }
+                let shown: MicrophoneHealth = self.settings.warnWhenMicSilent || health.warning == nil
+                    ? health
+                    : (stats.tapBuffers > 0 ? .live : .opening)
+                self.model?.apply(microphoneHealth: shown)
+            }
+        }
+    }
+
+    /// The one place an utterance stops being the utterance in flight.
+    ///
+    /// Everything that was armed for its lifetime is disarmed here, so no exit — a commit, a cancel,
+    /// an error, a spoken instruction — can leave Escape swallowed or a lock believed in.
+    private func closeUtterance() {
+        utterance = nil
+        hotkey.setRecordingEscape(false)
+        hotkey.releaseLock()
+        quieter.restore()
+        model?.apply(recordingLocked: false)
+        model?.apply(microphoneHealth: .opening)
+        // A device that connected mid-sentence was left alone; act on it now.
+        microphones.applyIfPending()
+    }
+
+    /// The monitor reports a double tap. The recording itself needs nothing — it is an ordinary
+    /// `.pressed` whose `.released` arrives later — so this only says so, and stretches the ceiling.
+    private func recordingLocked() {
+        guard let unit = utterance, !unit.stopRequested, !unit.cancelRequested else { return }
+        unit.locked = true
+        model?.apply(recordingLocked: true)
     }
 
     /// Correction → injection → history → dictionary hit counts.
@@ -1046,35 +1262,124 @@ public final class DictationController {
         // steps below, which is what lets the HUD distinguish a 1–3 s refinement from an insertion
         // that takes a few milliseconds. Announcing `.injecting` here would have the HUD say
         // "Inserting" for the whole of a wait that is not an insertion.
+        // Escape can arrive after the key has come up: while the engine is finalizing, and — with
+        // clean-up on — for the second or three the model takes. It still means "do not type this".
+        if unit.cancelRequested { finishCancelled(unit); return }
+
         let dropped = max(0, capture.statsSnapshot.dropped - unit.droppedBaseline)
-        let raw = outcome.text
         // Non-nil by construction: `run(_:)` awaits the decision before it builds the analyzer that
         // produced this outcome. The fallback is the primary language rather than a crash, because a
         // transcript labelled with the wrong language is a smaller loss than a lost transcript.
-        let localeIdentifier = unit.decision?.localeIdentifier ?? settings.localeIdentifier
+        var localeIdentifier = unit.decision?.localeIdentifier ?? settings.localeIdentifier
+        var heard = outcome.text
+        var lowConfidenceWords = outcome.lowConfidenceWords
+        var mixedLocales: [String] = []
+        // Opt-in: read each pause-separated stretch in both languages and keep the better one. Used
+        // only when it actually found two languages — for a dictation in one, the single continuous
+        // reading above is the better transcript and is left alone.
+        if let mixed = await readInBothLanguages(unit, chosen: localeIdentifier) {
+            heard = mixed.text
+            lowConfidenceWords = mixed.lowConfidenceWords
+            mixedLocales = mixed.localeIdentifiers
+            localeIdentifier = mixed.dominantLocale
+        }
+        if unit.cancelRequested { finishCancelled(unit); return }
+        // Immutable from here on: it crosses into a detached task below.
+        let raw = heard
 
         // Layer 2 runs off the main actor. `Corrector` is `Sendable` and the rule set was frozen at
         // key-down, so this is a pure function of two immutable values — the one piece of per-
         // utterance CPU work that is worth moving off the actor that is also drawing the HUD.
         let corrector = unit.corrector
-        let corrected: CorrectionResult
+        let correctedSpeech: CorrectionResult
         if corrector.isEmpty || raw.isEmpty {
-            corrected = CorrectionResult(text: raw, hits: [])
+            correctedSpeech = CorrectionResult(text: raw, hits: [])
         } else {
-            corrected = await Task.detached(priority: .userInitiated) {
+            correctedSpeech = await Task.detached(priority: .userInitiated) {
                 corrector.apply(to: raw)
             }.value
         }
 
+        // The refine popup is listening for a spoken command: this utterance is the instruction, not
+        // dictation. It goes to the popup as text — never typed, never filed, never edit-watched.
+        //
+        // `isInstruction` is what was true at key-down, and it is the half that matters most. The
+        // popup can stop listening while the instruction is still being spoken — Escape, its own
+        // timeout, a click elsewhere — and going by the waiter alone, that utterance then counted
+        // as ordinary dictation and was typed into the app, over the text the user had selected.
+        switch Self.routing(
+            isInstruction: unit.isInstruction,
+            popupListening: instructionWaiter != nil,
+            origin: unit.origin
+        ) {
+        case .handToPopup, .discard:
+            // One call for both: with no waiter left, `deliverInstruction` drops the words.
+            deliverInstruction(correctedSpeech.text)
+            return
+        case .type:
+            break
+        }
+
+        // "…, send it": the phrase comes off the end and a Return is owed instead. Before the
+        // snippet check, so "my signature, send it" still expands; never for a recording made from
+        // Edict's own window, which has nowhere to send to.
+        let send: SendPhrase.Result = settings.sendPhraseEnabled && unit.origin == .hotkey
+            ? SendPhrase.strip(correctedSpeech.text, phrases: settings.sendPhrases)
+            : SendPhrase.Result(text: correctedSpeech.text, matched: false)
+        let spoken = send.matched
+            ? CorrectionResult(text: send.text, hits: correctedSpeech.hits)
+            : correctedSpeech
+
+        // A dictation that is exactly a snippet's trigger becomes its expansion. Checked on the
+        // corrected text first (a correction may be what fixes the trigger), then on the raw speech.
+        let snippet = raw.isEmpty ? nil : (unit.snippets.match(spoken.text) ?? unit.snippets.match(raw))
+        let corrected = snippet.map { SnippetMatcher.expansionResult($0, said: spoken.text) }
+            ?? spoken
+
         // Opt-in, off by default: measured 1.0 s warm and 2.9 s cold, added between the user
         // releasing the key and the text appearing. See `Settings.refineBeforeInsert`.
-        let refinement = await refineBeforeInserting(
+        // Never for a snippet: an expansion is inserted exactly as the user saved it.
+        let refinement = snippet != nil ? nil : await refineBeforeInserting(
             corrected.text,
-            localeIdentifier: localeIdentifier
+            localeIdentifier: localeIdentifier,
+            tone: settings.tone(for: unit.target.bundleID),
+            // The dictionary's terms and correction targets, frozen at key-down. A term said in this
+            // dictation has to survive the clean-up.
+            protectedTerms: unit.dictionaryTerms
         )
 
+        if unit.cancelRequested { finishCancelled(unit); return }
+
         model?.apply(phase: .injecting)
-        let injection = await inject(refinement?.text ?? corrected.text, unit: unit)
+        let report = await inject(
+            refinement?.text ?? corrected.text,
+            unit: unit,
+            localeIdentifier: localeIdentifier,
+            // An expansion is inserted exactly as the user saved it, first letter included.
+            fit: snippet == nil
+        )
+        let injection = report.outcome
+
+        // Return, if it was asked for and everything says the text is where it was meant to go.
+        var returnPressed = false
+        if Self.mayPressReturn(
+            bundleID: unit.target.bundleID,
+            phraseMatched: send.matched,
+            autoSendApps: settings.appAutoSend
+        ), unit.origin == .hotkey, settings.autoInject {
+            let nothingToInsert = corrected.text.isEmpty && send.matched
+            if nothingToInsert {
+                // The phrase was the whole utterance: send what is already in the field.
+                returnPressed = await injector.pressReturn(into: unit.target, sameField: false)
+            } else if Self.landedForCertain(report) {
+                returnPressed = await injector.pressReturn(into: unit.target)
+            } else {
+                Log.inject.notice("""
+                    return not pressed: the insertion is \(report.evidence.rawValue, privacy: .public), \
+                    which is not proof the text is in the field
+                    """)
+            }
+        }
 
         let transcript = Transcript(
             rawText: raw,
@@ -1083,22 +1388,31 @@ public final class DictationController {
             audioDuration: outcome.audioDuration,
             transcribeDuration: outcome.latency,
             localeIdentifier: localeIdentifier,
+            localeIdentifiers: mixedLocales,
             targetBundleID: unit.target.bundleID,
             targetAppName: unit.target.appName,
             injection: injection,
             droppedBuffers: dropped,
-            lowConfidenceWords: outcome.lowConfidenceWords,
-            refinement: refinement
+            lowConfidenceWords: lowConfidenceWords,
+            refinement: refinement,
+            injectionEvidence: injection == .notAttempted ? nil : report.evidence,
+            returnPressed: returnPressed ? true : nil
         )
 
         if !raw.isEmpty {
             history.append(transcript)
+            // `report.typed`, not the text handed in: the injector may have collapsed newlines for
+            // a terminal or fitted the first letter to the sentence, and the watcher has to look
+            // for what is actually in the field.
+            watchForEdits(transcript, typed: report.typed, unit: unit)
         }
         if !corrected.hits.isEmpty {
             dictionary.recordHits(corrected.hits)
         }
 
-        utterance = nil
+        rememberForRedo(unit, transcript: transcript, report: report, snippet: snippet != nil)
+
+        closeUtterance()
         // What actually landed, which is the refined string when refinement ran. The HUD's last frame
         // should show the text that went into the document, not the version of it that did not.
         model?.apply(committed: refinement?.text ?? corrected.text, volatile: "")
@@ -1117,6 +1431,115 @@ public final class DictationController {
             """)
     }
 
+    // MARK: - Sending
+
+    /// Whether a Return may follow this dictation at all, before any of the checks at the moment of
+    /// pressing.
+    ///
+    /// An app the user has set to send every dictation always may. The spoken phrase may anywhere
+    /// except a terminal: there a Return runs whatever is on the line, and "send it" at the end of
+    /// a sentence is too ordinary a thing to say for that. A terminal has to be opted in by name.
+    static func mayPressReturn(bundleID: String?, phraseMatched: Bool, autoSendApps: Set<String>) -> Bool {
+        guard let bundleID else { return false }
+        if autoSendApps.contains(bundleID) { return true }
+        return phraseMatched && !InjectSeed.terminalBundles.contains(bundleID)
+    }
+
+    /// True only for the two kinds of evidence that prove the text reached the app: the field read
+    /// back changed, or the app read the clipboard after ⌘V. An insertion that is merely assumed
+    /// may have gone nowhere, and Return would then send whatever was in the field before.
+    static func landedForCertain(_ report: InjectionReport) -> Bool {
+        guard report.outcome.isSuccess else { return false }
+        return report.evidence == .fieldChanged || report.evidence == .readByTarget
+    }
+
+    // MARK: - Spoken commands
+
+    /// Where a finished utterance's words go.
+    enum SpeechRouting: Sendable, Hashable {
+        /// Ordinary dictation: correct, insert, file.
+        case type
+        /// An instruction for the refine popup, which is waiting for it.
+        case handToPopup
+        /// An instruction whose popup has gone. Dropped — never typed.
+        case discard
+    }
+
+    /// Pure, so the one rule that protects a selection is pinned by a test rather than by a
+    /// microphone: an utterance that began as an instruction can end as an instruction or as
+    /// nothing, and can never end as dictation.
+    static func routing(isInstruction: Bool, popupListening: Bool, origin: Origin) -> SpeechRouting {
+        if popupListening, isInstruction || origin == .hotkey { return .handToPopup }
+        if isInstruction { return .discard }
+        return .type
+    }
+
+    /// Hand the instruction to the waiting popup and end the utterance quietly.
+    ///
+    /// With nobody waiting any more the words are dropped: they were an instruction about a
+    /// selection, and the one place they must not go is into that selection.
+    private func deliverInstruction(_ text: String) {
+        let waiter = instructionWaiter
+        instructionWaiter = nil
+        closeUtterance()
+        guard let waiter else {
+            model?.clearLiveText()
+            model?.apply(phase: .idle)
+            Log.engine.notice("spoken command discarded: the popup had stopped listening")
+            return
+        }
+        model?.apply(committed: text, volatile: "")
+        model?.apply(phase: .idle)
+        playFeedback(.stop)
+        Log.engine.info("spoken command instruction captured: \(Transcript.wordCount(of: text), privacy: .public) words")
+        waiter.resume(returning: text)
+    }
+
+    private func resolveInstruction(_ text: String?) {
+        let waiter = instructionWaiter
+        instructionWaiter = nil
+        waiter?.resume(returning: text)
+    }
+
+    // MARK: - Edit rate
+
+    /// Start the zero-edit watch for a dictation that actually landed in another app.
+    ///
+    /// Nothing is watched for a failed or clipboard-only insertion (there is no field holding the
+    /// text), for Edict's own window, or when the user turned the measurement off.
+    private func watchForEdits(_ transcript: Transcript, typed: String, unit: Utterance) {
+        guard settings.measureEditRate, transcript.injection.isSuccess else { return }
+        guard unit.origin != .app, unit.target.bundleID != Self.ownBundleID else { return }
+        let id = transcript.id
+        let lowConfidence = transcript.lowConfidenceWords
+        let wordCount = transcript.wordCount
+
+        // Only asked for when it can lead somewhere: the switch is on, and the engine was unsure of
+        // at least one word of this dictation. Otherwise the watcher never looks for replacements.
+        var onSubstitutions: (@MainActor ([EditSubstitution]) -> Void)?
+        if settings.suggestRulesFromEdits, !lowConfidence.isEmpty {
+            onSubstitutions = { [weak self] substitutions in
+                guard let self else { return }
+                let suggestions = RuleSuggestion.from(
+                    substitutions,
+                    lowConfidenceWords: lowConfidence,
+                    dictationWordCount: wordCount,
+                    transcriptID: id,
+                    existing: self.dictionary.entries
+                )
+                self.model?.offer(suggestions)
+                // A count, never the words: they came out of another app's field.
+                Log.engine.info("rule suggestions offered: \(suggestions.count, privacy: .public)")
+            }
+        }
+
+        editWatcher.watch(id: id, inserted: typed, onVerdict: { [weak self] check in
+            self?.history.recordEditCheck(check, for: id)
+            let changed = check.changedWords.map { ", \($0) words changed" } ?? ""
+            Log.engine.info("edit check: \(check.outcome.rawValue, privacy: .public)\(changed, privacy: .public)")
+        }, onSubstitutions: onSubstitutions)
+    }
+
     // MARK: - Refine before inserting
 
     /// Clean the text up with the on-device model before it reaches the cursor, when the user has
@@ -1133,8 +1556,17 @@ public final class DictationController {
     /// this is the one branch in the file that decides whether a user's speech survives a model
     /// error, and it is otherwise reachable only by speaking into a microphone.
     /// `RefinementSurfaceModelTests` calls it directly.
-    func refineBeforeInserting(_ text: String, localeIdentifier: String) async -> RefinementRecord? {
+    ///
+    /// `tone` is the target app's (`Settings.tone(for:)`). `.verbatim` skips refinement entirely, even
+    /// with the switch on — a terminal or code editor gets exactly what was said.
+    func refineBeforeInserting(
+        _ text: String,
+        localeIdentifier: String,
+        tone: AppTone = .neutral,
+        protectedTerms: [String] = []
+    ) async -> RefinementRecord? {
         guard settings.refineBeforeInsert else { return nil }
+        guard tone != .verbatim else { return nil }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
         model?.apply(phase: .refining)
@@ -1147,14 +1579,18 @@ public final class DictationController {
             let result = try await refiner.refine(
                 text,
                 as: action,
-                localeIdentifier: localeIdentifier
+                localeIdentifier: localeIdentifier,
+                tone: tone,
+                protectedTerms: protectedTerms
             )
             return RefinementRecord(
                 action: action,
                 text: result.text,
                 duration: result.duration,
                 localeIdentifier: result.localeIdentifier,
-                localeUnsupported: result.wasLocaleUnsupported
+                localeUnsupported: result.wasLocaleUnsupported,
+                tone: tone == .neutral ? nil : tone,
+                instructionsFingerprint: result.instructionsFingerprint
             )
         } catch is CancellationError {
             // The user cancelled the utterance; there is nothing to say about a refinement that was
@@ -1168,7 +1604,8 @@ public final class DictationController {
                 action: action,
                 duration: Date().timeIntervalSince(started),
                 localeIdentifier: localeIdentifier,
-                failure: sentence
+                failure: sentence,
+                tone: tone == .neutral ? nil : tone
             )
         }
     }
@@ -1180,12 +1617,20 @@ public final class DictationController {
             : ", refinement declined or failed"
     }
 
-    private func inject(_ text: String, unit: Utterance) async -> InjectionOutcome {
-        guard !text.isEmpty else { return .notAttempted }
-        guard settings.autoInject else { return .notAttempted }
+    private func inject(
+        _ text: String,
+        unit: Utterance,
+        localeIdentifier: String,
+        fit: Bool
+    ) async -> InjectionReport {
+        func skipped() -> InjectionReport {
+            InjectionReport(outcome: .notAttempted, typed: text, evidence: .notAttempted)
+        }
+        guard !text.isEmpty else { return skipped() }
+        guard settings.autoInject else { return skipped() }
         // Dictated from Edict's own window: there is no foreign cursor, and injecting would type
         // the transcript into whichever of our own fields happens to have focus.
-        guard unit.origin != .app, unit.target.bundleID != Self.ownBundleID else { return .notAttempted }
+        guard unit.origin != .app, unit.target.bundleID != Self.ownBundleID else { return skipped() }
 
         // Only committed text ever gets here (RECON §4) — `finishAndCommit` returns finals only.
         let current = TextInjector.currentTarget()
@@ -1198,7 +1643,13 @@ public final class DictationController {
                 \(current.bundleID ?? "nil", privacy: .public)
                 """)
         }
-        return await injector.inject(text, into: unit.target)
+        let options = InjectionOptions(
+            caretFit: fit && settings.fitToCaret
+                ? CaretFit(protectedWords: unit.protectedWords, localeIdentifier: localeIdentifier)
+                : nil,
+            restoreClipboardOnRead: settings.restoreClipboardOnRead
+        )
+        return await injector.injectReporting(text, into: unit.target, options: options)
     }
 
     // MARK: - File import
@@ -1210,7 +1661,7 @@ public final class DictationController {
     /// no microphone and no disk. All three hop back through this controller so there is exactly one
     /// owner of the engine's single-session rule.
     public func importEnvironment() -> ImportQueue.Environment {
-        ImportQueue.Environment(
+        var environment = ImportQueue.Environment(
             analyzerFormat: { [weak self] locale in
                 await self?.importAnalyzerFormat(localeIdentifier: locale)
             },
@@ -1256,6 +1707,38 @@ public final class DictationController {
                 return self.settings.effectiveSecondaryLocaleIdentifier
             }
         )
+        // Always supplied, for the same reason the dual pass is: the switch can be flipped while the
+        // app runs, so the closure reads it per file and answers nil when the method is off.
+        environment.meeting = { [weak self] url, locale, reporting in
+            guard let self else { throw CancellationError() }
+            return try await self.runMeetingMethod(url: url, localeIdentifier: locale, reporting: reporting)
+        }
+        return environment
+    }
+
+    /// One file through the Whisper two-reader method, or `nil` when it does not apply.
+    ///
+    /// `nil` — the switch is off, or `transcribe-meeting` is not installed — sends the file on to
+    /// Apple's model. Anything that goes wrong after the tool has started is thrown, and the queue
+    /// fails the row with it: see `ImportQueue.Environment.meeting`.
+    ///
+    /// The engine is never touched, so this neither waits for a live dictation nor blocks one. The
+    /// dictionary's replacement rules still run afterwards, in `completeImport`; its biasing list
+    /// does not apply, because Whisper is given no prompt at all — the tool's README records a
+    /// prompt making the model invent loops over background chatter.
+    private func runMeetingMethod(
+        url: URL,
+        localeIdentifier: String,
+        reporting: ImportQueue.MeetingReporting
+    ) async throws -> ImportQueue.MeetingJob? {
+        guard settings.importUsesMeetingMethod, let tool = MeetingTool.locate() else { return nil }
+        reporting.onStep("Starting Whisper")
+        let transcript = try await tool.run(
+            audio: url,
+            language: MeetingTool.languageCode(forLocale: localeIdentifier),
+            onStep: reporting.onStep
+        )
+        return ImportQueue.MeetingJob(transcript: transcript)
     }
 
     /// The engine behind the import path, for the one test that needs a live dictation and an import
@@ -1509,7 +1992,8 @@ public final class DictationController {
             transcribeDuration: result.wallSeconds,
             localeIdentifier: dominant,
             localeIdentifiers: locales,
-            engine: module.engineIdentifier,
+            // The Whisper method names itself; an Apple import is named after the module it resolved.
+            engine: result.engineIdentifier ?? module.engineIdentifier,
             // No target and no attempt: see the note above.
             injection: .notAttempted,
             droppedBuffers: result.stats.dropped,
@@ -1525,7 +2009,7 @@ public final class DictationController {
         }
 
         Log.data.info("""
-            import saved: \(result.info.filename, privacy: .private(mask: .hash))             \(transcript.wordCount, privacy: .public) words,             \(transcript.segments.count, privacy: .public) segments,             \(corrected.hits.count, privacy: .public) corrections,             module \(module.rawValue, privacy: .public),             locale \(transcript.contributingLocales.joined(separator: "+"), privacy: .public),             quality \(result.quality.verdict.rawValue, privacy: .public),             \(String(format: "%.1f", result.realtimeFactor), privacy: .public)x realtime\
+            import saved: \(result.info.filename, privacy: .private(mask: .hash))             \(transcript.wordCount, privacy: .public) words,             \(transcript.segments.count, privacy: .public) segments,             \(corrected.hits.count, privacy: .public) corrections,             engine \(transcript.engine, privacy: .public),             locale \(transcript.contributingLocales.joined(separator: "+"), privacy: .public),             quality \(result.quality.verdict.rawValue, privacy: .public),             \(String(format: "%.1f", result.realtimeFactor), privacy: .public)x realtime\
             \(result.incompleteReason == nil ? "" : " INCOMPLETE", privacy: .public)
             """)
         return transcript.id
@@ -1553,6 +2037,284 @@ public final class DictationController {
             copy.text = corrector.apply(to: segment.text).text
             return copy
         }
+    }
+
+    // MARK: - Global shortcuts
+
+    /// Bring the registered chords in line with the settings. Idempotent.
+    private func configureShortcuts() {
+        if shortcuts.onAction == nil {
+            shortcuts.onAction = { [weak self] action in
+                switch action {
+                case .pasteLast: self?.pasteLastTranscript()
+                case .redoOtherLanguage: self?.redoInOtherLanguage()
+                case .meeting: break
+                }
+            }
+        }
+        shortcuts.set(settings.pasteLastEnabled ? settings.pasteLastChord : nil, for: .pasteLast)
+        // Without a second language there is no "other" to redo in, and a registered chord that
+        // can only ever say so would be taking the key from every other app for nothing.
+        let redo = settings.redoEnabled && settings.effectiveSecondaryLocaleIdentifier != nil
+        shortcuts.set(redo ? settings.redoChord : nil, for: .redoOtherLanguage)
+    }
+
+    /// Type the newest dictation again, into whatever has focus now.
+    ///
+    /// What turns a `clipboardOnly` outcome from a failure into one keystroke: the text is still in
+    /// history, and the clipboard it was left on may have been overwritten since. Imports are
+    /// skipped — nobody means "paste my 40-minute meeting" by this — and so is anything while a
+    /// recording is in flight.
+    public func pasteLastTranscript() {
+        guard utterance == nil else { return }
+        guard let transcript = history.transcripts.first(where: { !$0.isImported && !$0.text.isEmpty }) else {
+            Log.inject.notice("paste last: there is no dictation to paste")
+            return
+        }
+        let target = TextInjector.currentTarget()
+        guard target.bundleID != Self.ownBundleID else { return }
+        // The refined version if that is what was inserted the first time.
+        let text = transcript.refinement?.text.flatMap { $0.isEmpty ? nil : $0 } ?? transcript.text
+        let options = InjectionOptions(restoreClipboardOnRead: settings.restoreClipboardOnRead)
+        let injector = self.injector
+        Task {
+            let report = await injector.injectReporting(text, into: target, options: options)
+            Log.inject.info("""
+                paste last: \(report.outcome.rawValue, privacy: .public) \
+                (\(report.evidence.rawValue, privacy: .public))
+                """)
+        }
+    }
+
+    // MARK: - Two languages in one dictation
+
+    /// The shortest dictation worth reading twice. Below this there is rarely a pause to cut at,
+    /// and one stretch read in two languages is just a slower way of choosing one.
+    static let mixedMinimumSeconds: TimeInterval = 4
+
+    /// Read the finished dictation's audio a second way: cut at pauses, each stretch transcribed
+    /// in both languages, the better reading kept.
+    ///
+    /// No surveyed dictation app handles two languages inside one utterance, and this user
+    /// code-switches inside single sentences. Edict already had every part — `SpeechSegmenter`,
+    /// `DualPassImporter` and `LanguageScorer` — built for file import, where it took a clean
+    /// bilingual fixture from 41.5 % word error to 7.3 % at 4.3–5.1 times the cost (RECON). This is
+    /// that machinery pointed at the samples of the dictation that just ended.
+    ///
+    /// **It has not been measured on live dictation.** The same notes record it doing nothing for
+    /// far-field audio, and a cut in the middle of a sentence costs the engine its context. So it
+    /// is off by default, and its answer is used only when it found more than one language.
+    ///
+    /// - Returns: `nil` — keep the ordinary transcript — when the switch is off, the recording is
+    ///   too short or incomplete, a language is not ready, or only one language was found.
+    private func readInBothLanguages(_ unit: Utterance, chosen: String) async -> DualPassOutcome? {
+        guard settings.mixedLanguageDictation, unit.origin == .hotkey, !unit.isInstruction,
+              let secondaryIdentifier = appliedSecondaryLocale,
+              let format = analyzerFormat, localeDecisionDeferrable,
+              let recording = unit.audio?.snapshot, !recording.truncated,
+              recording.duration >= Self.mixedMinimumSeconds,
+              recording.sampleRate == format.sampleRate else { return nil }
+
+        // The language the user chose goes first: `LanguageScorer` breaks a tie by input order, so a
+        // stretch with no evidence either way stays in the language that was asked for.
+        let other = Settings.localeKey(chosen) == Settings.localeKey(secondaryIdentifier)
+            ? settings.localeIdentifier
+            : secondaryIdentifier
+        let first = await engine.resolveImportPass(preferGeneral: false, localeIdentifier: chosen)
+        let second = await engine.resolveImportPass(preferGeneral: false, localeIdentifier: other)
+        guard let firstPass = first.pass, let secondPass = second.pass else { return nil }
+
+        let biasing = unit.biasing
+        let engine = self.engine
+        func pass(_ pass: SpeechEngine.ImportPass) -> DualPassImporter.Pass {
+            DualPassImporter.Pass(localeIdentifier: pass.requestedIdentifier, module: pass.module) { stream in
+                try await engine.transcribeWaitingForSlot(
+                    input: stream,
+                    pass: pass,
+                    biasing: pass.module.supportsBiasing ? biasing : [],
+                    onUpdate: { _ in }
+                )
+            }
+        }
+
+        var stats = ImportStats()
+        stats.frames = recording.samples.count
+        stats.sampleRate = recording.sampleRate
+        let decoded = DecodedAudio(samples: recording.samples, sampleRate: recording.sampleRate, stats: stats)
+        let began = Date()
+        do {
+            let outcome = try await DualPassImporter(segmenter: SpeechSegmenter(options: .standard))
+                .run(decoded: decoded, format: format, passes: [pass(firstPass), pass(secondPass)])
+            Log.engine.info("""
+                both-language reading: \(outcome.sections.count, privacy: .public) sections, \
+                \(outcome.localeIdentifiers.joined(separator: "+"), privacy: .public), \
+                \(Date().timeIntervalSince(began), format: .fixed(precision: 2), privacy: .public) s
+                """)
+            guard outcome.failure == nil, outcome.isMixed, !outcome.text.trimmed.isEmpty else { return nil }
+            return outcome
+        } catch {
+            Log.engine.notice("both-language reading failed: \(Self.describe(error), privacy: .public)")
+            return nil
+        }
+    }
+
+    // MARK: - Redo in the other language
+
+    /// Everything a redo needs, frozen when the dictation finished.
+    private struct LastDictation {
+        var transcriptID: UUID
+        var recording: UtteranceAudio.Recording
+        /// Exactly what is in the document: what `selectJustInserted` has to find.
+        var typed: String
+        var fit: CaretFit.Change
+        var target: InjectionTarget
+        var engineLocale: SpeechEngine.UtteranceLocale
+        var biasing: [String]
+        var corrector: Corrector
+    }
+
+    /// Keep the finished dictation's audio for one possible redo.
+    ///
+    /// Only when there is something a redo could do: the text reached another app, a second
+    /// language is prepared, and the audio is whole. A snippet expansion is not a transcription of
+    /// anything and is never re-read; a refined dictation is left alone too, because what is in the
+    /// document is the model's wording and a redo would replace it with unrefined text.
+    private func rememberForRedo(_ unit: Utterance, transcript: Transcript, report: InjectionReport, snippet: Bool) {
+        lastDictation = nil
+        guard settings.redoEnabled, !snippet, transcript.refinement?.didInsertRefinedText != true,
+              report.outcome.isSuccess, !report.typed.isEmpty,
+              appliedSecondaryLocale != nil,
+              let decision = unit.decision,
+              let recording = unit.audio?.snapshot, !recording.truncated else { return }
+        lastDictation = LastDictation(
+            transcriptID: transcript.id,
+            recording: recording,
+            typed: report.typed,
+            fit: report.fit,
+            target: unit.target,
+            engineLocale: decision.engineLocale,
+            biasing: unit.biasing,
+            corrector: unit.corrector
+        )
+    }
+
+    /// Read the last dictation again in the other language and put that in place of the first
+    /// reading.
+    ///
+    /// The repair for the one failure a per-utterance language choice cannot prevent: the modifier
+    /// was missed, the English model was handed Indonesian, and what came back was fluent nonsense.
+    /// Nothing has to be said again — the audio is still in memory.
+    public func redoInOtherLanguage() {
+        guard utterance == nil, redoTask == nil else { return }
+        guard let last = lastDictation else {
+            model?.post(notice: DictationNotice(
+                label: "Nothing to redo",
+                sentence: "There is no recent dictation to read again in the other language."
+            ))
+            return
+        }
+        redoTask = Task { [weak self] in
+            await self?.performRedo(last)
+            self?.redoTask = nil
+        }
+    }
+
+    private func performRedo(_ last: LastDictation) async {
+        let other: SpeechEngine.UtteranceLocale = last.engineLocale == .primary ? .secondary : .primary
+        guard let identifier = other == .secondary ? appliedSecondaryLocale : settings.localeIdentifier,
+              let format = other == .secondary ? secondaryAnalyzerFormat : analyzerFormat,
+              let stream = last.recording.stream(format: format) else {
+            model?.post(notice: DictationNotice(
+                label: "Redo unavailable",
+                sentence: "The other language is not ready, so the dictation was left as it is."
+            ))
+            return
+        }
+
+        model?.apply(activeLocale: identifier, isSecondary: other == .secondary, reason: "reading again")
+        model?.apply(phase: .transcribing)
+        defer { model?.apply(phase: .idle) }
+
+        let outcome: TranscriptionOutcome
+        do {
+            outcome = try await engine.transcribe(
+                input: stream, module: .dictation, locale: other, biasing: last.biasing, onUpdate: { _ in })
+        } catch {
+            Log.engine.error("redo failed: \(Self.describe(error), privacy: .public)")
+            model?.post(notice: DictationNotice(
+                label: "Redo failed",
+                sentence: "The dictation could not be read again. What you have is unchanged."
+            ))
+            return
+        }
+        let raw = outcome.text
+        guard !raw.trimmed.isEmpty else {
+            model?.post(notice: DictationNotice(
+                label: "Nothing heard",
+                sentence: "Read in the other language, the recording produced no words. What you have is unchanged."
+            ))
+            return
+        }
+
+        let corrected = last.corrector.isEmpty
+            ? CorrectionResult(text: raw, hits: [])
+            : last.corrector.apply(to: raw)
+        let typed = TextInjector.normalise(
+            CaretFit.reapply(last.fit, to: corrected.text), for: last.target.bundleID)
+
+        // Take the first reading out and put this one in — or, if the first reading cannot be found
+        // and selected with certainty, change nothing and leave this one on the clipboard.
+        model?.apply(phase: .injecting)
+        var injection: InjectionOutcome
+        do {
+            let snapshot = try await selectionBridge.selectJustInserted(last.typed, in: last.target)
+            injection = await selectionBridge.replace(snapshot, with: typed)
+        } catch {
+            injection = .clipboardOnly
+            Self.writeToClipboard(typed)
+            Log.inject.notice("redo: the first reading could not be selected; the second is on the clipboard")
+            model?.post(notice: DictationNotice(
+                label: "On the clipboard",
+                sentence: "Read again in \(LanguageCode.badge(identifier)). Edict could not select the first "
+                    + "version to replace it, so the new one is on the clipboard."
+            ))
+        }
+
+        history.update(id: last.transcriptID) { transcript in
+            transcript.rawText = raw
+            transcript.text = corrected.text
+            transcript.corrections = corrected.hits
+            transcript.localeIdentifier = identifier
+            transcript.lowConfidenceWords = outcome.lowConfidenceWords
+            transcript.injection = injection
+            transcript.injectionEvidence = nil
+            transcript.editCheck = nil
+        }
+        // The same recording can be flipped back: a second press undoes the first.
+        if injection.isSuccess {
+            var next = last
+            next.engineLocale = other
+            next.typed = typed
+            lastDictation = next
+        } else {
+            lastDictation = nil
+        }
+        model?.apply(committed: corrected.text, volatile: "")
+        Log.engine.info("""
+            redo in \(identifier, privacy: .public): \(Transcript.wordCount(of: raw), privacy: .public) words, \
+            injection \(injection.rawValue, privacy: .public)
+            """)
+    }
+
+    /// The plain clipboard write for the redo's fallback. Marked transient, like every write Edict
+    /// makes on the user's behalf, so a clipboard manager that honours the convention skips it.
+    private static func writeToClipboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pasteboard.writeObjects([item])
     }
 
     // MARK: - Feedback
@@ -1617,6 +2379,8 @@ private final class Utterance {
     let target: InjectionTarget
     let biasing: [String]
     let corrector: Corrector
+    /// Whole-utterance voice shortcuts, frozen at key-down. See `SnippetMatcher`.
+    let snippets: SnippetMatcher
     /// The format every microphone buffer of this utterance is converted into.
     ///
     /// Frozen at key-down and **not** per-locale, unlike everything else about the language: capture
@@ -1646,20 +2410,47 @@ private final class Utterance {
     var session: (any TranscriptionSession)?
     var stopRequested = false
     var cancelRequested = false
+    /// Locked on with a double tap: no key is holding this recording open.
+    var locked = false
+    /// The utterance's own samples, when something has a use for them: a redo in the other
+    /// language, or a mixed-language reading. `nil` otherwise, and never written anywhere.
+    var audio: UtteranceAudio?
+
+    /// True when the refine popup was listening for a spoken command at key-down. Such an
+    /// utterance is an instruction for its whole life: it is handed to the popup or thrown away,
+    /// and never typed — even if the popup stopped listening while it was being spoken.
+    let isInstruction: Bool
+    /// Names that keep their capital when `CaretFit` lowers a mid-sentence first letter. Frozen at
+    /// key-down with the rest of the dictionary.
+    let protectedWords: Set<String>
+    /// The dictionary's terms and correction targets, for the clean-up's "nothing lost" check.
+    let dictionaryTerms: [String]
+    /// Names read from the focused window, still arriving when the utterance is built.
+    let screenTerms: Task<[String], Never>?
 
     init(
         origin: DictationController.Origin,
         target: InjectionTarget,
         biasing: [String],
         corrector: Corrector,
+        snippets: SnippetMatcher = .empty,
         captureFormat: AVAudioFormat?,
         provisional: LocaleDecision,
-        droppedBaseline: Int
+        droppedBaseline: Int,
+        isInstruction: Bool = false,
+        protectedWords: Set<String> = [],
+        dictionaryTerms: [String] = [],
+        screenTerms: Task<[String], Never>? = nil
     ) {
+        self.isInstruction = isInstruction
+        self.protectedWords = protectedWords
+        self.dictionaryTerms = dictionaryTerms
+        self.screenTerms = screenTerms
         self.origin = origin
         self.target = target
         self.biasing = biasing
         self.corrector = corrector
+        self.snippets = snippets
         self.captureFormat = captureFormat
         self.provisional = provisional
         self.droppedBaseline = droppedBaseline
@@ -1702,6 +2493,8 @@ struct LocaleDecision: Sendable, Equatable {
     let engineLocale: SpeechEngine.UtteranceLocale
     /// True when the language modifier chose this, for the HUD's tag.
     let isSecondary: Bool
+    /// Why, when an app's own rule had a say. `nil` for the ordinary case.
+    var reason: String? = nil
 }
 
 // MARK: - LiveTextRelay
@@ -1750,6 +2543,47 @@ private final class LiveTextRelay: Sendable {
                 return (pending.committed, pending.volatile)
             }
             if let latest { self.deliver(latest.0, latest.1) }
+        }
+    }
+}
+
+// MARK: - Listening for a spoken command
+
+extension DictationController: RefineInstructionListening {
+
+    public var instructionHint: String {
+        "Hold \(settings.hotkey.glyph) and say what to do with the selected text — for example "
+            + "\u{201C}make it shorter\u{201D} or \u{201C}terjemahkan ke bahasa Inggris\u{201D}."
+    }
+
+    /// Wait for the next utterance and return its text instead of typing it.
+    ///
+    /// Polls `stillWanted` four times a second so that closing the popup — Esc, a click elsewhere,
+    /// its own timeout — releases the next dictation at once, rather than swallowing it as an
+    /// instruction for a panel that is no longer there. An utterance already in progress at the
+    /// deadline is allowed to finish: the user is mid-sentence.
+    public func listenForInstruction(
+        timeout: Duration,
+        stillWanted: @escaping @MainActor () -> Bool
+    ) async -> String? {
+        guard instructionWaiter == nil else { return nil }
+        return await withCheckedContinuation { continuation in
+            instructionWaiter = continuation
+            Task { @MainActor [weak self] in
+                let deadline = ContinuousClock.now + timeout
+                while true {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, self.instructionWaiter != nil else { return }
+                    if !stillWanted() {
+                        self.resolveInstruction(nil)
+                        return
+                    }
+                    if ContinuousClock.now >= deadline, self.utterance == nil {
+                        self.resolveInstruction(nil)
+                        return
+                    }
+                }
+            }
         }
     }
 }

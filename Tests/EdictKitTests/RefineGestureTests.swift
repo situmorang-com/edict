@@ -369,7 +369,8 @@ struct RefineGestureTests {
                 refiner: refiner,
                 capture: capture,
                 settings: settings,
-                anchor: { .point(CGPoint(x: 100, y: 200)) }
+                anchor: { .point(CGPoint(x: 100, y: 200)) },
+                permissionGate: { nil }
             )
         }
     }
@@ -410,6 +411,31 @@ struct RefineGestureTests {
         let rig = Rig()
         _ = await rig.controller.run()
         #expect(rig.capture.log == ["begin", "suppress=false", "end"])
+    }
+
+    @Test("a closed permission gate refuses before any key is captured or panel shown")
+    func closedGateRefusesFirst() async throws {
+        let popup = FakePopup()
+        let selection = FakeSelection()
+        let refiner = FakeRefiner()
+        let capture = FakeCapture()
+        let controller = RefineGestureController(
+            popup: popup,
+            selection: selection,
+            refiner: refiner,
+            capture: capture,
+            settings: Settings(defaults: EphemeralDefaults()),
+            anchor: { .point(.zero) },
+            permissionGate: { "Edict needs Accessibility permission." }
+        )
+
+        let result = await controller.run()
+
+        #expect(result == .refused("Edict needs Accessibility permission."))
+        #expect(capture.log.isEmpty, "no key may be captured without the permission")
+        #expect(popup.presented.isEmpty)
+        #expect(refiner.calls.isEmpty)
+        #expect(selection.replacements.isEmpty)
     }
 
     @Test("a dismissal refines nothing and replaces nothing")

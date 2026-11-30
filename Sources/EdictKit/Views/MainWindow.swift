@@ -120,6 +120,7 @@ public struct MainWindow: View {
                 onShowInLog: { model.showInLog($0) },
                 onClearFinished: { model.importQueue.clearFinished() }
             )
+            .whisperMethod(model.settings.importUsesMeetingMethod && MeetingTool.locate() != nil)
             // Cheap, idempotent, and it takes no locale reservation — `AssetInventory` allows five
             // concurrently and `release` matches on the raw identifier string (RECON §6), so a list
             // read is the one locale operation that cannot leak a slot. Asked here rather than in

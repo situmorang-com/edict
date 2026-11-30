@@ -9,6 +9,10 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
         case term(String)
         /// "When you hear `heard`, write `write`." The guaranteed path (layer 2 of the dictionary).
         case correction(heard: String, write: String)
+        /// "When the *whole* dictation is `trigger`, insert `expansion` instead." A voice shortcut for a
+        /// block of text — a sign-off, a template. Never applied inside a sentence, never part of the
+        /// correction rules, never biased. See `SnippetMatcher`.
+        case snippet(trigger: String, expansion: String)
     }
 
     public var id: UUID
@@ -44,6 +48,7 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
         switch kind {
         case .term(let t): t
         case .correction(let heard, _): heard
+        case .snippet(let trigger, _): trigger
         }
     }
 
@@ -52,7 +57,13 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
         switch kind {
         case .term: nil
         case .correction(_, let write): write
+        case .snippet(_, let expansion): expansion
         }
+    }
+
+    public var isSnippet: Bool {
+        if case .snippet = kind { return true }
+        return false
     }
 
     public var isCorrection: Bool {
@@ -66,6 +77,8 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
         switch kind {
         case .term(let t): t
         case .correction(_, let write): write
+        // Never actually used: `biasingStrings` skips snippets, whose triggers are ordinary words.
+        case .snippet(let trigger, _): trigger
         }
     }
 
@@ -76,7 +89,7 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
     // emit `{"kind":{"term":{"_0":"Vercel"}}}`; this emits `{"type":"term","term":"Vercel"}`.
 
     private enum CodingKeys: String, CodingKey {
-        case id, type, term, heard, write, enabled, note, createdAt, hitCount, lastHitAt
+        case id, type, term, heard, write, trigger, expansion, enabled, note, createdAt, hitCount, lastHitAt
     }
 
     /// Every field optional so a hand-edited file with a missing `id` or `createdAt` still loads.
@@ -86,6 +99,8 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
         var term: String?
         var heard: String?
         var write: String?
+        var trigger: String?
+        var expansion: String?
         var enabled: Bool?
         var note: String?
         var createdAt: Date?
@@ -98,7 +113,15 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
     init?(raw: Raw) {
         let kind: Kind
         let declaredCorrection = raw.type?.lowercased() == "correction"
-        if declaredCorrection || raw.heard != nil {
+        if raw.type?.lowercased() == "snippet" || raw.trigger != nil {
+            // Both halves required: a trigger with nothing to expand to would insert an empty string
+            // over the user's dictation. The expansion keeps its inner line breaks; only its ends are
+            // trimmed.
+            guard let trigger = raw.trigger?.trimmed, !trigger.isEmpty,
+                  let expansion = raw.expansion?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !expansion.isEmpty else { return nil }
+            kind = .snippet(trigger: trigger, expansion: expansion)
+        } else if declaredCorrection || raw.heard != nil {
             guard let heard = (raw.heard ?? raw.term)?.trimmed, !heard.isEmpty else { return nil }
             // A `heard` with no `write` is meaningless as a correction; treat it as a plain term so the
             // user's typo degrades to something harmless instead of an empty-string replacement.
@@ -144,6 +167,10 @@ public struct DictionaryEntry: Codable, Identifiable, Hashable, Sendable {
             try c.encode("correction", forKey: .type)
             try c.encode(heard, forKey: .heard)
             try c.encode(write, forKey: .write)
+        case .snippet(let trigger, let expansion):
+            try c.encode("snippet", forKey: .type)
+            try c.encode(trigger, forKey: .trigger)
+            try c.encode(expansion, forKey: .expansion)
         }
         try c.encode(enabled, forKey: .enabled)
         try c.encodeIfPresent(note, forKey: .note)
@@ -604,7 +631,9 @@ public final class DictionaryStore {
         let now = Date()
 
         let scored: [(text: String, score: Double)] = entries.compactMap { entry in
-            guard entry.enabled else { return nil }
+            // Snippet triggers are ordinary phrases ("my sign-off"), and the measured lesson of RECON §5
+            // is that a longer list biases worse — so they never take a slot.
+            guard entry.enabled, !entry.isSnippet else { return nil }
             let text = entry.biasingCandidate.trimmed
             // Single characters are useless as contextual strings and dilute the list.
             guard text.count > 1 else { return nil }
@@ -664,6 +693,10 @@ public final class DictionaryStore {
                 // casing, and emits no hit when the casing already matches.
                 let rule = CorrectionRule(entryID: entry.id, heard: term, write: term)
                 if rule.isUsable { rules.append(rule) }
+            case .snippet:
+                // Whole-utterance only, by `SnippetMatcher`. As a find-and-replace rule it would paste
+                // a block of text into the middle of any sentence that happened to contain the trigger.
+                continue
             }
         }
 
@@ -680,6 +713,26 @@ public final class DictionaryStore {
     }
 
     /// Convenience: the corrector configured from the current entries and settings.
+    /// The first word of every enabled term and correction target that starts with a capital.
+    ///
+    /// For `CaretFit`, which lowers the first letter of a dictation that continues a sentence and
+    /// must not do it to a name the user has taken the trouble to teach Edict. Compared exactly, so
+    /// "Vercel" protects "Vercel" and says nothing about "vercel".
+    public func capitalisedFirstWords() -> Set<String> {
+        var words: Set<String> = []
+        for entry in entries where entry.enabled {
+            let text: String
+            switch entry.kind {
+            case .term(let term): text = term
+            case .correction(_, let write): text = write
+            case .snippet: continue
+            }
+            guard let word = CaretFit.firstWord(of: text), word.first?.isUppercase == true else { continue }
+            words.insert(word)
+        }
+        return words
+    }
+
     public func corrector(includeTermCaseNormalisation: Bool) -> Corrector {
         Corrector(rules: compiledRules(includeTermCaseNormalisation: includeTermCaseNormalisation))
     }
@@ -793,6 +846,20 @@ public final class DictionaryStore {
         switch kind {
         case .term(let t): heard = t.trimmed; isCorrection = false
         case .correction(let h, _): heard = h.trimmed; isCorrection = true
+        case .snippet(let trigger, let expansion):
+            // A snippet fires only when the whole dictation is its trigger, so the prose-collision risk
+            // of a correction does not apply. What does: a one-word trigger expands every time that word
+            // is all the user says ("thanks" as a reply becomes the sign-off).
+            if trigger.trimmed.isEmpty || expansion.trimmed.isEmpty {
+                return EntryRisk(level: .warning, message: "A snippet needs both a trigger phrase and the text it expands to.")
+            }
+            if CorrectionRule.tokenise(trigger).count < 2 {
+                return EntryRisk(
+                    level: .notice,
+                    message: "A one-word trigger expands whenever \"\(trigger.trimmed)\" is the whole dictation. Two or three words are safer."
+                )
+            }
+            return .ok
         }
 
         guard !heard.isEmpty else {

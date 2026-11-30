@@ -173,6 +173,17 @@ public struct RefinementRecord: Codable, Hashable, Sendable {
     /// A failure here is never allowed to cost the dictation: what the user said is inserted
     /// unchanged and this says so, rather than the text vanishing into a model error.
     public var failure: String?
+    /// The tone clean-up was asked for, or `nil` for neutral and for records written before tones
+    /// existed. See `AppTone`.
+    public var tone: AppTone?
+    /// A fingerprint of the instructions the model was given, or `nil` for records from before it
+    /// was kept and for refinements that failed before the model was asked.
+    ///
+    /// The instructions themselves are not stored: they are two kilobytes, identical across every
+    /// dictation made with the same action and tone, and derivable from the code. What is worth
+    /// keeping per transcript is whether the wording shown *now* is the wording used *then* — which
+    /// is what comparing this against today's fingerprint answers.
+    public var instructionsFingerprint: String?
 
     public init(
         action: RefinementAction,
@@ -180,8 +191,12 @@ public struct RefinementRecord: Codable, Hashable, Sendable {
         duration: TimeInterval = 0,
         localeIdentifier: String = Settings.Default.localeIdentifier,
         localeUnsupported: Bool = false,
-        failure: String? = nil
+        failure: String? = nil,
+        tone: AppTone? = nil,
+        instructionsFingerprint: String? = nil
     ) {
+        self.instructionsFingerprint = instructionsFingerprint
+        self.tone = tone
         self.action = action
         self.text = text
         self.duration = duration
@@ -266,6 +281,20 @@ public struct Transcript: Codable, Identifiable, Hashable, Sendable {
     /// See `RefinementRecord` for why the refined string is kept here instead of replacing `text`.
     public var refinement: RefinementRecord?
 
+    /// Whether the inserted text was sent as inserted or edited by hand first, or `nil` — which is every
+    /// import, every recording from Edict's own window, every dictation from before the measurement
+    /// existed and every dictation made with `Settings.measureEditRate` off. Filled in by
+    /// `EditWatcher` about twenty seconds after the insertion, so a fresh row has none yet.
+    public var editCheck: EditCheck?
+
+    /// What Edict knew about the insertion beyond which rung ran, or `nil` for transcripts from
+    /// before it was recorded and for anything that was never meant to be inserted.
+    public var injectionEvidence: InjectionEvidence?
+
+    /// True when Edict pressed Return after inserting this dictation — the send phrase, or an app
+    /// set to send every dictation. `nil` for everything else, which is nearly everything.
+    public var returnPressed: Bool?
+
     /// The engine identifier written into new transcripts. RECON §1: `DictationTranscriber`, not
     /// `SpeechTranscriber` — contextual-string biasing is a measured no-op on the latter.
     public static let currentEngine = "apple.dictationtranscriber"
@@ -294,8 +323,13 @@ public struct Transcript: Codable, Identifiable, Hashable, Sendable {
         source: TranscriptSource = .dictated,
         segments: [TranscriptSegment] = [],
         quality: RecognitionQuality? = nil,
-        refinement: RefinementRecord? = nil
+        refinement: RefinementRecord? = nil,
+        editCheck: EditCheck? = nil,
+        injectionEvidence: InjectionEvidence? = nil,
+        returnPressed: Bool? = nil
     ) {
+        self.injectionEvidence = injectionEvidence
+        self.returnPressed = returnPressed
         self.id = id
         self.createdAt = createdAt
         self.rawText = rawText
@@ -318,6 +352,7 @@ public struct Transcript: Codable, Identifiable, Hashable, Sendable {
         self.segments = segments
         self.quality = quality
         self.refinement = refinement
+        self.editCheck = editCheck
     }
 
     public var wordCount: Int { Self.wordCount(of: text) }
@@ -389,6 +424,10 @@ public struct Transcript: Codable, Identifiable, Hashable, Sendable {
         // `try?` for the same reason as `quality`: a malformed refinement block must cost the note
         // about the refinement, never the transcript it is attached to.
         refinement = try? c.decodeIfPresent(RefinementRecord.self, forKey: .refinement)
+        // Newest key: a malformed check costs the metric for this row, never the row.
+        editCheck = try? c.decodeIfPresent(EditCheck.self, forKey: .editCheck)
+        injectionEvidence = try? c.decodeIfPresent(InjectionEvidence.self, forKey: .injectionEvidence)
+        returnPressed = try? c.decodeIfPresent(Bool.self, forKey: .returnPressed)
     }
 }
 
@@ -418,6 +457,47 @@ public enum InjectionOutcome: String, Codable, Hashable, Sendable, CaseIterable 
         case .clipboardOnly: "Clipboard only"
         case .notAttempted: "Not injected"
         case .failed: "Failed"
+        }
+    }
+}
+
+/// What Edict actually knows about an insertion, as opposed to which rung ran.
+///
+/// `InjectionOutcome.paste` used to cover three different states of knowledge: the field was read
+/// back and had changed; nothing could be read back; and nothing could be read back *and nobody
+/// ever asked for the clipboard*. The third is not a paste at all. Three independent signals now
+/// separate them — the target reading the pasteboard, the field's Accessibility fingerprint, and
+/// the policy learned for the app — and this is the summary of the first two.
+public enum InjectionEvidence: String, Codable, Sendable, Hashable, CaseIterable {
+    /// The field was read back and holds the text. The strongest answer there is.
+    case fieldChanged
+    /// The target asked the pasteboard for the text after ⌘V, and the field cannot be read back.
+    /// Terminals and most Electron apps land here.
+    case readByTarget
+    /// Pasted with nothing to check it against: the field is unreadable and the receipt was
+    /// unavailable — switched off, or spent by something that read the clipboard before ⌘V did.
+    case assumed
+    /// ⌘V was posted and nothing asked for the clipboard. The text was not pasted; it has been left
+    /// on the clipboard.
+    case neverRead
+    /// The field was read back and had not changed.
+    case fieldUnchanged
+    /// Typed as keystrokes, which nothing verifies.
+    case typed
+    /// Nothing was attempted: a permission is missing, a password field has focus, or the app's
+    /// policy is clipboard-only.
+    case notAttempted
+
+    /// One plain sentence for the history pane, or `nil` where the outcome already says it all.
+    public var sentence: String? {
+        switch self {
+        case .fieldChanged: "The field was read back and holds the text."
+        case .readByTarget: "The app read the clipboard; its field cannot be read back."
+        case .assumed: "Pasted, with nothing to check it against."
+        case .neverRead: "Nothing read the clipboard after \u{2318}V, so the text was not pasted."
+        case .fieldUnchanged: "The field was read back and had not changed."
+        case .typed: "Typed as keystrokes, which cannot be verified."
+        case .notAttempted: nil
         }
     }
 }
@@ -840,6 +920,33 @@ public final class HistoryStore {
             transcripts.removeLast(dropped)
         }
         scheduleSave()
+    }
+
+    /// Attach the edit verdict to a transcript that is already stored.
+    ///
+    /// The verdict arrives about twenty seconds after `append`, so this is a mutation of an existing
+    /// row rather than part of creating one. Word counts do not change, so `wordTotal` is untouched. A
+    /// transcript deleted in the meantime is simply not found, and the verdict is dropped with it.
+    public func recordEditCheck(_ check: EditCheck, for id: UUID) {
+        guard let index = transcripts.firstIndex(where: { $0.id == id }) else { return }
+        transcripts[index].editCheck = check
+        scheduleSave()
+    }
+
+    /// Change a stored transcript in place — a dictation re-read in the other language, a speaker
+    /// given a name. Keeps the word total right, which a direct write to the array would not.
+    ///
+    /// - Returns: false when the transcript is no longer in the store.
+    @discardableResult
+    public func update(id: UUID, _ change: (inout Transcript) -> Void) -> Bool {
+        guard let index = transcripts.firstIndex(where: { $0.id == id }) else { return false }
+        let before = transcripts[index].wordCount
+        change(&transcripts[index])
+        // The id is the row's identity; a change that tried to move it is undone rather than trusted.
+        transcripts[index].id = id
+        wordTotal += transcripts[index].wordCount - before
+        scheduleSave()
+        return true
     }
 
     public func remove(ids: Set<UUID>) {

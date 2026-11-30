@@ -57,6 +57,52 @@ public extension InjectionOutcome {
     }
 }
 
+// MARK: - Options and report
+
+/// What the caller wants from one injection, beyond the text.
+///
+/// A value passed per call rather than state on the injector, because the same injector serves the
+/// dictation path, the refine popup's replace and the history pane's retry, and only the first of
+/// those is adding words to a sentence the user is in the middle of.
+public struct InjectionOptions: Sendable {
+    /// Fit the text to what is before the caret — see `CaretFit`. `nil` leaves the text alone.
+    public var caretFit: CaretFit?
+    /// Put the text on the pasteboard as a promise, and restore the user's clipboard when the
+    /// target has read it rather than on a timer. See `PasteReceipt`.
+    public var restoreClipboardOnRead: Bool
+
+    public init(caretFit: CaretFit? = nil, restoreClipboardOnRead: Bool = false) {
+        self.caretFit = caretFit
+        self.restoreClipboardOnRead = restoreClipboardOnRead
+    }
+
+    /// Text in, text out, nothing adapted. What `inject(_:into:)` uses.
+    public static let plain = InjectionOptions()
+}
+
+/// Everything one injection has to say for itself.
+public struct InjectionReport: Sendable, Hashable {
+    public var outcome: InjectionOutcome
+    /// Exactly what was typed: after newline collapsing for terminals and after `CaretFit`. This
+    /// is what the edit watcher has to look for, not the text it was handed.
+    public var typed: String
+    public var evidence: InjectionEvidence
+    /// What `CaretFit` changed, if it ran.
+    public var fit: CaretFit.Change
+
+    public init(
+        outcome: InjectionOutcome,
+        typed: String,
+        evidence: InjectionEvidence,
+        fit: CaretFit.Change = .init()
+    ) {
+        self.outcome = outcome
+        self.typed = typed
+        self.evidence = evidence
+        self.fit = fit
+    }
+}
+
 // MARK: - TextInjector
 
 /// Puts text where the user's cursor is, and reports which strategy actually worked.
@@ -88,6 +134,10 @@ public actor TextInjector {
 
     /// Set once `prewarm()` has run, so `inject` never pays the cold cost twice.
     private var warmed = false
+
+    /// The element the last injection typed into. Kept for one question only — "is this still the
+    /// field?" — before a Return is pressed on the user's behalf. See `pressReturn`.
+    private var lastFocusedElement: AXUIElement?
 
     /// - Parameter policies: the learned-policy store. Defaults to the process-wide one, which is what
     ///   keeps two injectors — the dictation controller's and the history pane's retry path — from
@@ -298,12 +348,26 @@ public actor TextInjector {
     /// Runs the ladder: verified AX insert → pasteboard + layout-resolved Cmd-V → Unicode keystrokes →
     /// clipboard only. Returns the rung that actually worked.
     public func inject(_ text: String, into target: InjectionTarget) async -> InjectionOutcome {
-        guard !text.isEmpty else { return .notAttempted }
+        await injectReporting(text, into: target, options: .plain).outcome
+    }
+
+    /// The ladder, with what it typed and what it knows about whether that landed.
+    public func injectReporting(
+        _ text: String,
+        into target: InjectionTarget,
+        options: InjectionOptions = .plain
+    ) async -> InjectionReport {
+        guard !text.isEmpty else {
+            return InjectionReport(outcome: .notAttempted, typed: text, evidence: .notAttempted)
+        }
         await prewarm()
 
         var strategy = strategy(for: target.bundleID)
-        let payload = Self.normalise(text, for: target.bundleID)
-        let expectedDelta = payload.utf16.count
+        var payload = Self.normalise(text, for: target.bundleID)
+        var fit = CaretFit.Change()
+        func report(_ outcome: InjectionOutcome, _ evidence: InjectionEvidence) -> InjectionReport {
+            InjectionReport(outcome: outcome, typed: payload, evidence: evidence, fit: fit)
+        }
 
         // Rung 0. RECON is explicit that all three gates are checked up front and never inferred from an
         // AXError: an untrusted system-wide element returns `.cannotComplete`, not `.apiDisabled`, which
@@ -317,11 +381,11 @@ public actor TextInjector {
                 injection gate closed: axTrusted=\(trusted, privacy: .public) \
                 postEvent=\(canPost, privacy: .public) secureInput=\(secureInput, privacy: .public)
                 """)
-            return leaveOnClipboard(payload)
+            return report(leaveOnClipboard(payload), .notAttempted)
         }
 
         if strategy == .clipboardOnly {
-            return leaveOnClipboard(payload)
+            return report(leaveOnClipboard(payload), .notAttempted)
         }
 
         // Rung 3, hoisted: Unicode typing is opt-in per app (RECON is explicit that it must never be a
@@ -331,16 +395,35 @@ public actor TextInjector {
         if strategy == .unicodeOnly {
             if InjectUnicode.type(payload, source: eventSource) {
                 Log.inject.info("typed \(payload.utf16.count) UTF-16 units as keystrokes")
-                return .keystrokes
+                return report(.keystrokes, .typed)
             }
             Log.inject.error("unicode keystroke injection could not construct its events")
-            return leaveOnClipboard(payload)
+            return report(leaveOnClipboard(payload), .notAttempted)
         }
 
         // One focus lookup for the whole ladder. The first system-wide AX read in a process costs
         // 31–42 ms (RECON §26); the focused element cannot change between rungs because the user is not
         // touching anything, so doing it twice would just pay that twice.
         let focus = InjectAX.focused()
+        lastFocusedElement = focus?.element
+
+        // Fit the text to the sentence it is joining, now that there is a field to read. Before
+        // either rung, because both type the same payload and the verification below counts its
+        // length. An unreadable field leaves the text exactly as dictated.
+        if let caretFit = options.caretFit, let focus {
+            let context = InjectAX.caretContext(focus, windowUTF16: CaretFit.windowUTF16)
+            let fitted = caretFit.fit(payload, to: context)
+            payload = fitted.text
+            fit = fitted.change
+            if !fit.isEmpty {
+                Log.inject.debug("""
+                    caret fit: space=\(fit.addedLeadingSpace, privacy: .public) \
+                    lowered=\(fit.loweredFirstLetter, privacy: .public) \
+                    trailing=\(fit.addedTrailingSpace, privacy: .public)
+                    """)
+            }
+        }
+        let expectedDelta = payload.utf16.count
 
         // Rung 1: verified Accessibility insert.
         if strategy == .axFirst {
@@ -350,7 +433,7 @@ public actor TextInjector {
                     switch verdict {
                     case .confirmedInserted:
                         Log.inject.info("AX insert verified in \(target.appName ?? "?", privacy: .public)")
-                        return .accessibility
+                        return report(.accessibility, .fieldChanged)
                     case .confirmedNotInserted, .cannotVerify:
                         // One arm, because `demotionReason` is what decides — the two verdicts differ
                         // in why, not in what happens next.
@@ -375,30 +458,124 @@ public actor TextInjector {
             // and after rung 1, so a partial AX write cannot be mistaken for the paste landing.
             let fingerprint = focus.map { InjectAX.fingerprint($0.element) }
 
-            let landed = await paste(payload) {
+            let landed = await paste(payload, onRead: options.restoreClipboardOnRead) {
                 guard let focus, let fingerprint else { return nil }
                 return InjectAX.waitForChange(focus.element, from: fingerprint, expectedUTF16Delta: expectedDelta)
             }
 
-            switch landed {
-            case .some(true):
+            switch Self.pasteEvidence(proved: landed.proved, receipt: landed.receipt) {
+            case .fieldChanged:
                 Log.inject.info("paste verified in \(target.appName ?? "?", privacy: .public)")
-                return .paste
-            case nil:
-                // The element exposes nothing readable, so success is unprovable either way. Reporting
-                // `.paste` is the honest best guess — the alternative is telling the user it failed when
-                // it almost certainly worked (terminals are the canonical case).
+                return report(.paste, .fieldChanged)
+            case .readByTarget:
+                Log.inject.info("""
+                    paste read by \(target.appName ?? "?", privacy: .public) \
+                    \(landed.receiptMs ?? -1, privacy: .public) ms after Cmd-V; field unreadable
+                    """)
+                return report(.paste, .readByTarget)
+            case .assumed:
+                // The element exposes nothing readable and the receipt had nothing to say, so
+                // success is unprovable either way. Reporting `.paste` is the honest best guess —
+                // the alternative is telling the user it failed when it almost certainly worked.
                 Log.inject.info("paste unverifiable in \(target.appName ?? "?", privacy: .public); assuming success")
-                return .paste
-            case .some(false):
+                return report(.paste, .assumed)
+            case .neverRead:
+                // `paste` has already left the text on the clipboard as real data.
+                Log.inject.error("""
+                    nothing read the clipboard after Cmd-V in \(target.appName ?? "?", privacy: .public); \
+                    the text is on the clipboard
+                    """)
+                return report(.clipboardOnly, .neverRead)
+            case .fieldUnchanged, .typed, .notAttempted:
                 // Provably dropped. Do not silently escalate to keystroke typing: the UI should offer
                 // "type character by character in this app" and let the user opt in.
                 Log.inject.error("paste provably did not land in \(target.appName ?? "?", privacy: .public)")
+                return report(leaveOnClipboard(payload), .fieldUnchanged)
             }
         }
 
         // Rung 4: give up loudly. The text is on the clipboard and the UI must say which app refused.
-        return leaveOnClipboard(payload)
+        return report(leaveOnClipboard(payload), .notAttempted)
+    }
+
+    /// The two paste signals, combined. Pure, so the table is testable without a pasteboard.
+    ///
+    /// The field's own answer always wins when there is one: a receipt says the app *read* the
+    /// text, not that it put it anywhere. The receipt decides only what the field cannot.
+    static func pasteEvidence(proved: Bool?, receipt: PasteReceipt.State) -> InjectionEvidence {
+        switch proved {
+        case .some(true): return .fieldChanged
+        case .some(false): return .fieldUnchanged
+        case nil:
+            switch receipt {
+            case .readAfterPost: return .readByTarget
+            case .neverRead: return .neverRead
+            case .readBeforePost, .unused: return .assumed
+            }
+        }
+    }
+
+    // MARK: Return
+
+    /// Why a Return was not pressed. Logged, and pinned by tests; never shown as an error, because
+    /// not sending is always the safe outcome.
+    enum ReturnRefusal: String, Sendable {
+        case gateClosed, focusMoved, fieldChanged, secureField, modifiersHeld, noEvents
+    }
+
+    /// Press Return in `target`, to send what was just dictated — or decline.
+    ///
+    /// A wrong Return sends a message, runs a command or submits a form, and none of those can be
+    /// taken back. So this refuses unless every one of these holds *now*, re-checked at the moment
+    /// of pressing rather than trusted from the insertion a few hundred milliseconds earlier:
+    ///
+    /// - the three injection gates are open, which rules out a password field having taken focus;
+    /// - the app in front is still the app the dictation was for;
+    /// - with `sameField`, the focused element is still the one the text was typed into;
+    /// - that element is not a secure field;
+    /// - no modifier is physically held, because ⌥Return and ⇧Return are different commands.
+    ///
+    /// - Parameter sameField: false only when nothing was inserted — the utterance was the send
+    ///   phrase and nothing else — so there is no "field the text went into" to compare against.
+    public func pressReturn(into target: InjectionTarget, sameField: Bool = true) async -> Bool {
+        if let refusal = await returnRefusal(for: target, sameField: sameField) {
+            Log.inject.notice("return not pressed: \(refusal.rawValue, privacy: .public)")
+            return false
+        }
+        guard let source = eventSource ?? CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: false)
+        else {
+            Log.inject.notice("return not pressed: \(ReturnRefusal.noEvents.rawValue, privacy: .public)")
+            return false
+        }
+        // Assigned, never OR-ed, for the reason `postCommandV` gives: a fresh event carries a stray
+        // default flag, and a plain Return must be exactly that.
+        down.flags = []
+        up.flags = []
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        Log.inject.info("return pressed in \(target.appName ?? "?", privacy: .public)")
+        return true
+    }
+
+    func returnRefusal(for target: InjectionTarget, sameField: Bool) async -> ReturnRefusal? {
+        let checked = gate()
+        guard checked.axTrusted, checked.canPostEvents, !checked.secureInputEnabled else { return .gateClosed }
+        guard Self.currentTarget().bundleID == target.bundleID else { return .focusMoved }
+        let focus = InjectAX.focused()
+        if let focus, focus.subrole == (kAXSecureTextFieldSubrole as String) || focus.role == "AXSecureTextField" {
+            return .secureField
+        }
+        if sameField {
+            // Unknown on either side is a refusal: "probably the same field" is not good enough to
+            // press a key that cannot be unpressed.
+            guard let was = lastFocusedElement, let now = focus?.element, CFEqual(was, now) else {
+                return .fieldChanged
+            }
+        }
+        if Self.waitForCleanModifiers().stillHeld { return .modifiersHeld }
+        return nil
     }
 
     private func leaveOnClipboard(_ text: String) -> InjectionOutcome {
@@ -464,13 +641,45 @@ public actor TextInjector {
         return max(0, budgetMs - elapsedMs)
     }
 
+    /// How long after ⌘V the target is given to ask for the text before Edict concludes nobody is
+    /// going to. Measured from the post. FluidVoice uses the same second; Handy waits eight and then
+    /// restores anyway, which is the timer this exists to get rid of.
+    static let receiptBudgetMs = 1000
+
+    /// How long the clipboard is held after the target's read before the old contents go back.
+    /// The provider is asked once (measured), so this is not waiting for a second receipt — it is
+    /// room for an app that reads, then does its own work, before it looks again by another route.
+    static let receiptQuietMs = 150
+
+    /// What one paste found out.
+    struct PasteResult: Sendable {
+        /// The field's answer: changed, provably unchanged, or unreadable.
+        var proved: Bool?
+        var receipt: PasteReceipt.State
+        /// Milliseconds from ⌘V to the target's read, when there was one.
+        var receiptMs: Int?
+    }
+
     /// Snapshot → write → wait for clean modifiers → Cmd-V → verify-poll → restore.
     ///
     /// The verify poll deliberately sits *between* the post and the restore, so the time it spends
     /// polling **is** the settle delay: a native app finishes in ~40 ms while Electron gets the full
     /// budget. RECON §16 is emphatic that a fixed sleep here is the classic "Cmd-V pasted my OLD
     /// clipboard" bug, because the target reads the pasteboard lazily on its own run loop.
-    private func paste(_ text: String, verify: () -> Bool?) async -> Bool? {
+    ///
+    /// ## With `onRead`
+    ///
+    /// The text goes on the pasteboard as a promise, and being asked for it is proof the target
+    /// read it (`PasteReceipt`). That replaces the timer on exactly the path where there was nothing
+    /// else to go on — a field that cannot be read back:
+    ///
+    /// - read after ⌘V → hold `receiptQuietMs`, then restore;
+    /// - read *before* ⌘V → something else took the one receipt there is. Fall back to the timed
+    ///   budget, which is what every paste did before this existed;
+    /// - never read within `receiptBudgetMs` → nothing pasted. The text is written again as real
+    ///   data and **left** there, because restoring would put the old clipboard back under a paste
+    ///   that may still be on its way.
+    private func paste(_ text: String, onRead: Bool, verify: () -> Bool?) async -> PasteResult {
         let snapshot = InjectPasteboard.snapshot()
 
         // Edict's hotkey is a HELD modifier. Posting Cmd-V while Right Option is still physically down
@@ -481,31 +690,70 @@ public actor TextInjector {
             Log.inject.error("hardware modifiers still held after \(waited.waitedMs) ms; Cmd-V may be contaminated")
         }
 
-        guard let ourChangeCount = InjectPasteboard.writeTransient(text) else { return false }
+        // A promise that could not be written falls back to the plain write, and takes the receipt
+        // with it: a receipt nobody can trigger would read as "never read" for ever.
+        var receipt: PasteReceipt? = onRead ? PasteReceipt(text: text) : nil
+        var written = receipt.flatMap { InjectPasteboard.writePromised($0) }
+        if written == nil {
+            receipt = nil
+            written = InjectPasteboard.writeTransient(text)
+        }
+        guard let ourChangeCount = written else {
+            return PasteResult(proved: false, receipt: .unused, receiptMs: nil)
+        }
 
         guard await postCommandV() else {
             _ = InjectPasteboard.restore(snapshot)
-            return false
+            return PasteResult(proved: false, receipt: .unused, receiptMs: nil)
         }
+        receipt?.markPosted()
 
         // A floor before the poll starts: RECON measured no app reading the pasteboard faster than this,
         // and polling immediately just burns a cycle.
         let postedAt = DispatchTime.now()
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - postedAt.uptimeNanoseconds) / 1_000_000)
+        }
         usleep(UInt32(Self.settleFloorMs) * 1000)
         let proved = verify()
 
-        // The restore is what makes an unverifiable paste dangerous, so it waits for the budget the
-        // poll would have spent. See `settleWaitMs`.
-        let elapsedMs = Int(
-            (DispatchTime.now().uptimeNanoseconds - postedAt.uptimeNanoseconds) / 1_000_000
-        )
-        let remainingMs = Self.settleWaitMs(verdict: proved, elapsedMs: elapsedMs)
-        if remainingMs > 0 {
-            Log.inject.debug("""
-                paste unverifiable; holding the clipboard \(remainingMs, privacy: .public) ms longer \
-                before restoring
-                """)
-            try? await Task.sleep(for: .milliseconds(remainingMs))
+        var state = receipt?.state ?? .unused
+        if proved == nil, let receipt {
+            // Nothing to read back, so the receipt is the only evidence there will be. Wait for it.
+            // `Task.sleep`, not `usleep`: the provider is asked on the main thread (measured), and
+            // this actor's queue has no business being held while it waits.
+            while receipt.state == .neverRead, elapsedMs() < Self.receiptBudgetMs {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            state = receipt.state
+        }
+
+        switch Self.restoreDecision(proved: proved, receipt: state) {
+        case .leaveText:
+            // Promised data dies with the process that promised it. Left as a promise, a quit in the
+            // next minute would empty the user's clipboard of the one copy of what they said.
+            if NSPasteboard.general.changeCount == ourChangeCount {
+                _ = InjectPasteboard.writeTransient(text)
+            }
+            return PasteResult(proved: proved, receipt: state, receiptMs: nil)
+
+        case .afterQuiet:
+            try? await Task.sleep(for: .milliseconds(Self.receiptQuietMs))
+
+        case .afterBudget:
+            // The restore is what makes an unverifiable paste dangerous, so it waits for the budget
+            // the poll would have spent. See `settleWaitMs`.
+            let remainingMs = Self.settleWaitMs(verdict: proved, elapsedMs: elapsedMs())
+            if remainingMs > 0 {
+                Log.inject.debug("""
+                    paste unverifiable; holding the clipboard \(remainingMs, privacy: .public) ms longer \
+                    before restoring
+                    """)
+                try? await Task.sleep(for: .milliseconds(remainingMs))
+            }
+
+        case .now:
+            break
         }
 
         let now = NSPasteboard.general.changeCount
@@ -517,7 +765,28 @@ public actor TextInjector {
         } else {
             _ = InjectPasteboard.restore(snapshot)
         }
-        return proved
+        return PasteResult(proved: proved, receipt: state, receiptMs: receipt?.readAfterPostMs)
+    }
+
+    /// When the user's clipboard goes back, given what the paste found out.
+    enum RestoreDecision: Sendable, Hashable {
+        /// Proved one way or the other by the field itself; nothing left to wait for.
+        case now
+        /// The target read the text; give it a moment, then restore.
+        case afterQuiet
+        /// No evidence at all; wait out the timed budget, as every paste did before receipts.
+        case afterBudget
+        /// Nobody read it. Do not restore.
+        case leaveText
+    }
+
+    static func restoreDecision(proved: Bool?, receipt: PasteReceipt.State) -> RestoreDecision {
+        if proved != nil { return .now }
+        switch receipt {
+        case .readAfterPost: return .afterQuiet
+        case .neverRead: return .leaveText
+        case .readBeforePost, .unused: return .afterBudget
+        }
     }
 
     private func postCommandV() async -> Bool {
@@ -823,6 +1092,69 @@ private enum InjectAX {
         )
     }
 
+    // MARK: Caret context
+
+    /// The few characters either side of the caret, for `CaretFit`.
+    ///
+    /// Never a password field, whatever it exposes. Reads a window through the parameterized
+    /// `AXStringForRange` where the element offers it, so a 200-page document costs 200 characters;
+    /// falls back to slicing `AXValue` only when that value is already small enough to be cheap.
+    /// Anything that does not answer leaves that side `nil`, and `CaretFit` changes nothing without
+    /// evidence.
+    static func caretContext(_ focus: InjectFocus, windowUTF16: Int) -> CaretFit.Context {
+        if focus.subrole == (kAXSecureTextFieldSubrole as String) || focus.role == "AXSecureTextField" {
+            return .unknown
+        }
+        let element = focus.element
+        guard let selection = copyRange(element, kAXSelectedTextRangeAttribute as String),
+              selection.location >= 0, selection.length >= 0 else { return .unknown }
+
+        let beforeStart = max(0, selection.location - windowUTF16)
+        let beforeLength = selection.location - beforeStart
+        let afterStart = selection.location + selection.length
+
+        var before: String?
+        var after: String?
+        if beforeLength == 0 {
+            before = ""   // the caret is at the very start, and that is an answer
+        } else {
+            before = copyString(element, forRange: CFRange(location: beforeStart, length: beforeLength))
+        }
+        // The length after the caret is not known without the character count; ask for a little and
+        // let the element clip it. One character is all `CaretFit` looks at.
+        if let total = copyInt(element, kAXNumberOfCharactersAttribute as String) {
+            let available = max(0, min(8, total - afterStart))
+            after = available == 0 ? "" : copyString(element, forRange: CFRange(location: afterStart, length: available))
+        }
+
+        if before == nil || after == nil,
+           let value = copyString(element, kAXValueAttribute as String) {
+            let units = Array(value.utf16)
+            // Only when the whole value is small. Slicing a megabyte of someone's document to learn
+            // one character is not a trade worth making on every dictation.
+            if units.count <= 20_000, afterStart <= units.count {
+                if before == nil {
+                    before = String(utf16CodeUnits: Array(units[beforeStart..<selection.location]), count: beforeLength)
+                }
+                if after == nil {
+                    let end = min(units.count, afterStart + 8)
+                    after = String(utf16CodeUnits: Array(units[afterStart..<end]), count: end - afterStart)
+                }
+            }
+        }
+        return CaretFit.Context(before: before, after: after)
+    }
+
+    private static func copyString(_ element: AXUIElement, forRange range: CFRange) -> String? {
+        guard let value = makeRange(location: range.location, length: range.length) else { return nil }
+        var out: CFTypeRef?
+        let error = AXUIElementCopyParameterizedAttributeValue(
+            element, kAXStringForRangeParameterizedAttribute as CFString, value, &out
+        )
+        guard error == .success, let out, CFGetTypeID(out) == CFStringGetTypeID() else { return nil }
+        return (out as! CFString) as String
+    }
+
     // MARK: Strategy A
 
     /// The pre-flight decision rule. Without a *readable* channel, a `.success` return from the write is
@@ -924,6 +1256,91 @@ private enum InjectAX {
 
 // MARK: - Pasteboard
 
+// MARK: - Paste receipt
+
+/// The text of one paste, handed to the pasteboard as a promise — and, as a side effect of being
+/// asked to keep it, a record of when somebody read it.
+///
+/// Handy, FluidVoice and OpenWhispr each arrived at this independently, which is the best evidence
+/// that it works: the pasteboard does not fetch promised data until a reader wants it, so the fetch
+/// is a read receipt. It is the only signal there is for a field Accessibility cannot read back.
+///
+/// **Measured on this machine** (RECON, "Paste — the read receipt"), on a private pasteboard so no
+/// clipboard was harmed: a promise written from a background queue is asked for on the **main
+/// thread**; a reader in another process got the text 10.7 ms after asking; `changeCount` does not
+/// move when the promise is kept; and the provider is asked **once** — a second reader is served
+/// from the pasteboard's own copy and produces no second receipt. That last fact is why a read that
+/// arrives before ⌘V is fatal to the signal, and is reported as its own state rather than ignored.
+///
+/// It also costs something. With the main thread blocked for 1.5 s the reader waited 1.19 s for
+/// its paste: while a promise is outstanding, the target app waits on Edict's main thread.
+///
+/// `@unchecked Sendable`: written by the injector's queue and by the main thread, every field
+/// behind `lock`.
+final class PasteReceipt: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+
+    enum State: Sendable, Hashable {
+        /// No promise was used: the feature is off, or the write failed before it mattered.
+        case unused
+        /// Nobody has asked for the text.
+        case neverRead
+        /// Somebody asked before ⌘V was posted — a clipboard manager, most likely. The one receipt
+        /// is spent and says nothing about the target.
+        case readBeforePost
+        /// Asked for after ⌘V. The target read it.
+        case readAfterPost
+    }
+
+    private let text: String
+    private let lock = NSLock()
+    private var postedAt: DispatchTime?
+    private var readAt: DispatchTime?
+    private var readWasBeforePost = false
+
+    init(text: String) {
+        self.text = text
+    }
+
+    /// ⌘V has gone out. Reads from here on are the target's.
+    func markPosted() {
+        lock.withLock { if postedAt == nil { postedAt = .now() } }
+    }
+
+    var state: State {
+        lock.withLock {
+            guard readAt != nil else { return .neverRead }
+            return readWasBeforePost ? .readBeforePost : .readAfterPost
+        }
+    }
+
+    /// Milliseconds from ⌘V to the read, or `nil` unless the read came after it.
+    var readAfterPostMs: Int? {
+        lock.withLock {
+            guard let readAt, let postedAt, !readWasBeforePost else { return nil }
+            return Int((readAt.uptimeNanoseconds &- postedAt.uptimeNanoseconds) / 1_000_000)
+        }
+    }
+
+    func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        // Data first: the reader is waiting on this call.
+        item.setString(text, forType: type)
+        noteRead()
+    }
+
+    /// The bookkeeping half of the callback, separate so a test can drive it without a pasteboard.
+    func noteRead() {
+        lock.withLock {
+            guard readAt == nil else { return }
+            readAt = .now()
+            readWasBeforePost = postedAt == nil
+        }
+    }
+}
+
 private struct InjectPasteboardSnapshot {
     var items: [[String: Data]]
 }
@@ -988,6 +1405,21 @@ private enum InjectPasteboard {
         // A `public.file-url` flavor logs a benign `sandbox_extension_consume failed` line to stderr on
         // restore. RECON confirmed it is a red herring: the bytes still compare identical.
         return pasteboard.writeObjects(items)
+    }
+
+    /// The same write as `writeTransient`, with the string as a promise the receipt keeps.
+    ///
+    /// The two marker types stay eager, on purpose: a clipboard manager that honours them decides to
+    /// skip the item from the type list alone, without asking for the string — and an eager reader
+    /// that does ask spends the only receipt there is.
+    static func writePromised(_ receipt: PasteReceipt, to pasteboard: NSPasteboard = .general) -> Int? {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        guard item.setDataProvider(receipt, forTypes: [.string]) else { return nil }
+        item.setData(Data(), forType: transientType)
+        item.setData(Data(), forType: autoGeneratedType)
+        guard pasteboard.writeObjects([item]) else { return nil }
+        return pasteboard.changeCount
     }
 
     /// Returns the `changeCount` our write produced, so the restore can tell "nobody touched it" from

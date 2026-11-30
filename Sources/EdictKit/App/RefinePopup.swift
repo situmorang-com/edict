@@ -7,15 +7,21 @@ import SwiftUI
 
 // MARK: - What the popup is showing
 
-/// The three things the popup can be showing. There is no fourth, and in particular there is no
-/// empty state: a panel that is on screen showing nothing is the failure this enum exists to
-/// prevent. Every path out of ``choosing`` leads either off screen or to one of the other two.
+/// What the popup can be showing. There is no empty state: a panel that is on screen showing nothing
+/// is the failure this enum exists to prevent. Every path out of ``choosing`` leads either off screen
+/// or to one of the others, and every one of the others closes itself on a deadline.
 public enum RefinePopupState: Sendable, Hashable {
     /// The three keys. The only state that accepts a choice.
     case choosing
     /// The model is running on the chosen action. Measured at 0.84–1.24 s (RECON, "On-device text
     /// refinement"), so this is seen on *every* use — it is a first-class state, not an edge case.
     case working(RefinementAction)
+    /// Key 4 was pressed: waiting for the user to hold the dictation key and say what to do with the
+    /// selection. The hint names the key ("Hold ⌥ and say what to do"). Closes itself after
+    /// ``RefinePopupTimeouts/listen`` if nothing is said.
+    case listening(hint: String)
+    /// The model is running on a spoken instruction, which is shown so the user can see what was heard.
+    case commanding(String)
     /// One finished sentence saying what went wrong. Closes itself after
     /// ``RefinePopupTimeouts/failureDwell``.
     case failed(String)
@@ -29,6 +35,9 @@ public enum RefinePopupOutcome: Sendable, Hashable {
     /// The user picked an action. The panel has already moved to ``RefinePopupState/working(_:)``
     /// by the time this is delivered, so the caller does not have to remember to do it.
     case chose(RefinementAction)
+    /// The user pressed the speak key. The panel is already in ``RefinePopupState/listening(hint:)``;
+    /// the caller collects the spoken instruction and calls ``RefinePopupController/showCommanding(_:)``.
+    case speak
     /// No action was picked, for the stated reason.
     case dismissed(RefinePopupDismissal)
 }
@@ -83,6 +92,7 @@ public enum RefinePopupKey: Sendable, Hashable {
         case kVK_ANSI_1, kVK_ANSI_Keypad1: return .digit(1)
         case kVK_ANSI_2, kVK_ANSI_Keypad2: return .digit(2)
         case kVK_ANSI_3, kVK_ANSI_Keypad3: return .digit(3)
+        case kVK_ANSI_4, kVK_ANSI_Keypad4: return .digit(4)
         default: return nil
         }
     }
@@ -107,17 +117,22 @@ public struct RefinePopupTimeouts: Sendable, Hashable {
     /// How long a failure sentence stays. One sentence is read in about two; six seconds allows for
     /// looking away and back, and needs no dismissal gesture.
     public var failureDwell: Duration
+    /// How long the listening state waits for a spoken instruction. Long enough to read the hint and
+    /// speak a sentence; short enough that a forgotten panel does not hold the next dictation hostage.
+    public var listen: Duration
 
     public static let standard = RefinePopupTimeouts(
         choice: .seconds(8),
         work: .seconds(20),
-        failureDwell: .seconds(6)
+        failureDwell: .seconds(6),
+        listen: .seconds(15)
     )
 
-    public init(choice: Duration, work: Duration, failureDwell: Duration) {
+    public init(choice: Duration, work: Duration, failureDwell: Duration, listen: Duration = .seconds(15)) {
         self.choice = choice
         self.work = work
         self.failureDwell = failureDwell
+        self.listen = listen
     }
 }
 
@@ -284,15 +299,24 @@ final class RefinePopupSession {
     private let timeouts: RefinePopupTimeouts
     private var deadline: Task<Void, Never>?
     private var isClosed = false
+    /// The listening state's hint, or `nil` when the speak key is not offered — commands switched
+    /// off, or no dictation engine to listen with.
+    let speakHint: String?
 
     var isResolved: Bool { deliver == nil }
+    var isOpen: Bool { !isClosed }
+
+    /// The key that starts a spoken command: the one after the last action.
+    nonisolated static let speakDigit = RefinementAction.allCases.count + 1
 
     init(
         timeouts: RefinePopupTimeouts = .standard,
+        speakHint: String? = nil,
         onState: @escaping (RefinePopupState) -> Void = { _ in },
         onClose: @escaping () -> Void = {},
         deliver: @escaping (RefinePopupOutcome) -> Void
     ) {
+        self.speakHint = speakHint
         self.timeouts = timeouts
         self.onState = onState
         self.onClose = onClose
@@ -318,6 +342,10 @@ final class RefinePopupSession {
         // `isResolved` guard is the same rule stated for the case where the panel is still up.
         guard !isClosed else { return false }
         switch (state, key) {
+        case (.choosing, .digit(let n)) where n == Self.speakDigit:
+            guard !isResolved, speakHint != nil else { return false }
+            chooseSpeak()
+            return true
         case (.choosing, .digit(let n)):
             guard !isResolved, let action = Self.action(forDigit: n) else { return false }
             choose(action)
@@ -326,11 +354,12 @@ final class RefinePopupSession {
             guard !isResolved else { return false }
             dismiss(.escape)
             return true
-        case (.failed, .escape):
-            // Nothing left to resolve; this just takes the sentence away early.
+        case (.failed, .escape), (.listening, .escape):
+            // Nothing left to resolve; this takes the sentence away early, or abandons the command
+            // before anything was said. The caller sees the panel close and stops listening.
             close()
             return true
-        case (.working, _), (.failed, .digit):
+        case (.working, _), (.commanding, _), (.failed, .digit), (.listening, .digit):
             return false
         }
     }
@@ -364,8 +393,33 @@ final class RefinePopupSession {
         }
     }
 
+    func chooseSpeak() {
+        guard let speakHint, resolve(.speak) else { return }
+        transition(to: .listening(hint: speakHint))
+        arm(timeouts.listen) { [weak self] in
+            self?.fail("No instruction was heard. Your text is unchanged.")
+        }
+    }
+
+    /// The spoken instruction arrived; show it while the model works.
+    func startCommand(_ instruction: String) {
+        guard case .listening = state else { return }
+        transition(to: .commanding(instruction))
+        arm(timeouts.work) { [weak self] in
+            self?.fail(
+                "The command is taking longer than expected. If it finishes, the text will still be "
+                    + "replaced."
+            )
+        }
+    }
+
     func dismiss(_ reason: RefinePopupDismissal) {
-        guard resolve(.dismissed(reason)) else { return }
+        guard resolve(.dismissed(reason)) else {
+            // Already resolved as `.speak`: a click elsewhere while listening abandons the command, so
+            // the next dictation is typed normally instead of being taken as an instruction.
+            if case .listening = state { close() }
+            return
+        }
         close()
     }
 
@@ -469,6 +523,13 @@ public final class RefinePopupController {
     /// offer keys to ``handle(keyCode:rawFlags:)`` at all.
     public var isPresented: Bool { session != nil }
 
+    /// True while the panel is waiting for a spoken instruction — and false once it has failed,
+    /// closed or moved on, which is what tells the listener to stop holding the next dictation.
+    public var isListening: Bool {
+        if case .listening = session?.state { return true }
+        return false
+    }
+
     /// The state the panel is showing, for tests and for logging.
     var state: RefinePopupState? { session?.state }
 
@@ -485,6 +546,11 @@ public final class RefinePopupController {
     /// answer, and the dwell takes it away. The rule this file enforces everywhere is that no path
     /// leaves the popup on screen without an owner.
     public func present(anchor: RefinePopupAnchor) async -> RefinePopupOutcome {
+        await present(anchor: anchor, speakHint: nil)
+    }
+
+    /// Present with the speak key offered when `speakHint` is non-nil. See ``RefinePopupOutcome/speak``.
+    public func present(anchor: RefinePopupAnchor, speakHint: String?) async -> RefinePopupOutcome {
         // A second presentation takes the panel over rather than queueing behind the first: the
         // first one's selection is stale by definition, since the user has pressed the chord again.
         session?.close()
@@ -492,6 +558,7 @@ public final class RefinePopupController {
         return await withCheckedContinuation { continuation in
             let session = RefinePopupSession(
                 timeouts: timeouts,
+                speakHint: speakHint,
                 onState: { [weak self] state in self?.render(state) },
                 onClose: { [weak self] in self?.tearDown() },
                 deliver: { outcome in continuation.resume(returning: outcome) }
@@ -500,6 +567,11 @@ public final class RefinePopupController {
             show(anchor: anchor)
             session.start()
         }
+    }
+
+    /// Show the spoken instruction while the model works on it.
+    public func showCommanding(_ instruction: String) {
+        session?.startCommand(instruction)
     }
 
     /// Replace the working state with one finished sentence, which then closes itself.
@@ -572,9 +644,7 @@ public final class RefinePopupController {
         // the VoiceOver cursor, and that is a consequence of never taking focus, not an oversight.
         panel.setAccessibilitySubrole(.systemFloatingWindow)
 
-        let host = NSHostingView(rootView: RefinePopupView(state: .choosing, choose: { [weak self] in
-            self?.session?.choose($0)
-        }))
+        let host = NSHostingView(rootView: view(for: .choosing))
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
         self.host = host
@@ -584,10 +654,17 @@ public final class RefinePopupController {
     /// Push a new state into the view and resize the panel around it.
     private func render(_ state: RefinePopupState) {
         guard let host, let panel else { return }
-        host.rootView = RefinePopupView(state: state, choose: { [weak self] in
-            self?.session?.choose($0)
-        })
+        host.rootView = view(for: state)
         resize(panel, to: CGSize(width: RefinePopupMetrics.panelWidth, height: measuredHeight()))
+    }
+
+    private func view(for state: RefinePopupState) -> RefinePopupView {
+        RefinePopupView(
+            state: state,
+            offersSpeak: session?.speakHint != nil,
+            choose: { [weak self] in self?.session?.choose($0) },
+            speak: { [weak self] in self?.session?.chooseSpeak() }
+        )
     }
 
     /// The panel's height for the state currently in the view.

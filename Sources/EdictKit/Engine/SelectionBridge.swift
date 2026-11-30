@@ -60,6 +60,9 @@ public enum SelectionError: Error, Sendable, Hashable, LocalizedError {
     case selectionTooLong(units: Int, limit: Int)
     /// Reserved for the replace half when it is surfaced as a thrown error rather than an outcome.
     case replaceFailed(String)
+    /// The text Edict inserted a moment ago could not be found immediately before the caret, or
+    /// could not be selected and read back. Nothing was changed.
+    case insertedTextNotFound
 
     public var errorDescription: String? {
         switch self {
@@ -78,6 +81,8 @@ public enum SelectionError: Error, Sendable, Hashable, LocalizedError {
                 + "Select a shorter passage."
         case .replaceFailed(let why):
             why
+        case .insertedTextNotFound:
+            "Edict could not find the text it just inserted in front of the cursor, so it left that text alone."
         }
     }
 }
@@ -279,6 +284,61 @@ public actor SelectionBridge {
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
+    }
+
+    // MARK: Select what was just inserted
+
+    /// Select the text Edict inserted a moment ago, so it can be replaced.
+    ///
+    /// For "redo in the other language": the first reading is already in the document and has to
+    /// come out before the second goes in. `replace` works on a selection, and the user has not
+    /// made one — so this makes it, and proves it, before anything destructive is allowed to run.
+    ///
+    /// Every step is verified, and any doubt is a refusal with nothing changed:
+    ///
+    /// 1. the app in front is still the app the text went into;
+    /// 2. nothing is selected — a selection the user has made since is theirs, and replacing it
+    ///    would destroy text this was never told about;
+    /// 3. the characters immediately before the caret **are** the inserted text, read back through
+    ///    Accessibility. If the user has typed since, or moved the caret, they are not;
+    /// 4. after asking the field to select that range, its own selected text reads back as the
+    ///    inserted text. An app that accepts the write and ignores it — the Electron failure the
+    ///    whole injection ladder is built around — fails here.
+    ///
+    /// - Returns: a snapshot `replace(_:with:)` accepts.
+    /// - Throws: `SelectionError.insertedTextNotFound` for any of the refusals above.
+    public func selectJustInserted(_ inserted: String, in target: InjectionTarget) async throws -> SelectionSnapshot {
+        await prewarm()
+        if let closed = Self.closedGate() { throw SelectionError.notPermitted(closed) }
+        guard Self.isSameTarget(target, TextInjector.currentTarget()) else {
+            throw SelectionError.insertedTextNotFound
+        }
+        try Self.checkLength(inserted)
+        guard let focus = SelectionAX.focused() else { throw SelectionError.noFocusedElement }
+
+        let length = inserted.utf16.count
+        guard length > 0,
+              let caret = SelectionAX.copyRange(focus.element, kAXSelectedTextRangeAttribute as String),
+              let range = Self.rangeOfInserted(caret: caret, insertedUTF16: length) else {
+            throw SelectionError.insertedTextNotFound
+        }
+        guard SelectionAX.string(focus.element, in: range) == inserted else {
+            Log.inject.notice("redo: the text before the caret is not what was inserted; leaving it alone")
+            throw SelectionError.insertedTextNotFound
+        }
+        guard SelectionAX.select(range, in: focus.element),
+              SelectionAX.selectedText(focus.element) == inserted else {
+            Log.inject.notice("redo: the field did not take the selection; leaving the text alone")
+            throw SelectionError.insertedTextNotFound
+        }
+        return SelectionSnapshot(text: inserted, target: target, route: .accessibility)
+    }
+
+    /// Where the inserted text must be if it is still there: the `insertedUTF16` units ending at the
+    /// caret. `nil` when there is a selection, or not that much text before the caret.
+    static func rangeOfInserted(caret: CFRange, insertedUTF16: Int) -> CFRange? {
+        guard caret.length == 0, insertedUTF16 > 0, caret.location >= insertedUTF16 else { return nil }
+        return CFRange(location: caret.location - insertedUTF16, length: insertedUTF16)
     }
 
     // MARK: Replace
@@ -580,6 +640,27 @@ enum SelectionAX {
     /// as the same answer with text visibly selected on screen.
     static func selectedText(_ element: AXUIElement) -> String? {
         copyString(element, kAXSelectedTextAttribute as String)
+    }
+
+    /// The text in `range`, through the parameterized attribute, or `nil` when the element does not
+    /// answer it.
+    static func string(_ element: AXUIElement, in range: CFRange) -> String? {
+        guard let value = makeRange(location: range.location, length: range.length) else { return nil }
+        var out: CFTypeRef?
+        let error = AXUIElementCopyParameterizedAttributeValue(
+            element, kAXStringForRangeParameterizedAttribute as CFString, value, &out
+        )
+        guard error == .success, let out, CFGetTypeID(out) == CFStringGetTypeID() else { return nil }
+        return (out as! CFString) as String
+    }
+
+    /// Ask the element to select `range`. A `true` here is a return code and proves nothing; the
+    /// caller reads the selection back.
+    static func select(_ range: CFRange, in element: AXUIElement) -> Bool {
+        guard let value = makeRange(location: range.location, length: range.length) else { return false }
+        return AXUIElementSetAttributeValue(
+            element, kAXSelectedTextRangeAttribute as CFString, value
+        ) == .success
     }
 
     // MARK: Replace

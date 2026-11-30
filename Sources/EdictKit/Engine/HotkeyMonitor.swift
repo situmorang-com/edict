@@ -48,6 +48,12 @@ public enum HotkeyGesture: Sendable, Hashable {
     /// The refine-selection chord fired. Dictation deliberately did **not** arm; there is no
     /// matching release event and none is owed.
     case refinePopup
+    /// A double tap of the dictation key locked the recording on. The `.pressed` it belongs to has
+    /// already been emitted; its `.released` now waits for the next press of the key rather than
+    /// for a release. Advisory — the events stream alone is enough to run the recording.
+    case recordingLocked
+    /// Escape was pressed while a recording was open, and swallowed. Discard the recording.
+    case cancelRecording
 }
 
 /// One keystroke the monitor captured on behalf of a non-activating panel.
@@ -520,6 +526,11 @@ public final class HotkeyMonitor: Sendable {
         case arming
         /// Counting down the rest of `alternateWindow` to `.alternateSettled`.
         case settling
+        /// A short hold has ended and its `.released` is being held back for `doubleTapGap`, in
+        /// case it was the first tap of two.
+        case deferring
+        /// A recording has just been locked on; counting down to its `.alternateSettled`.
+        case lockSettling
     }
 
     private final class TapState: @unchecked Sendable {
@@ -584,6 +595,30 @@ public final class HotkeyMonitor: Sendable {
         /// Set after a failed re-enable so the watchdog reports `.permissionLost` exactly once.
         var reportedPermissionLost = false
         var reEnableCount = 0
+
+        // MARK: Double tap
+
+        /// Whether two quick taps lock a recording on. Off restores the hold machine exactly as it
+        /// was: no release is ever deferred and no tap is ever remembered.
+        var lockEnabled = false
+        /// When a clean tap too short to arm came up. A second press within `doubleTapGap` of this
+        /// starts a locked recording.
+        var lastTapUp: CFAbsoluteTime?
+        /// A hold that armed and was let go inside `tapMax`. Its `.released` is owed and is being
+        /// held back: a second tap turns the recording it started into a locked one.
+        var releaseDeferred = false
+        /// A recording is running with no key held. `.pressed` has been emitted and `.released` is
+        /// owed; the next press of the dictation key pays it.
+        var locked = false
+        /// The dictation key is down on a press that was a command — it locked a recording on, or
+        /// stopped one — so its release means nothing.
+        var ignoreNextUp = false
+
+        // MARK: Escape while recording
+
+        /// Set by the controller for the life of an utterance. While true the capture tap swallows a
+        /// plain Escape and reports `.cancelRecording`.
+        var escapeArmed = false
 
         // MARK: Key capture
 
@@ -667,6 +702,27 @@ public final class HotkeyMonitor: Sendable {
     /// supply rather than inherit.
     private let pollFlags: @Sendable () -> UInt64
 
+    /// The longest a press may last and still count as a tap rather than a hold.
+    ///
+    /// Above `armDelay` on purpose: a relaxed tap runs 80–200 ms, so some first taps arm and open
+    /// the microphone before they come up. Those are handled by holding their `.released` back
+    /// (see `TapState.releaseDeferred`), not by pretending they did not happen. Nobody dictates a
+    /// word in a quarter of a second — the shortest real dictations in the user's history are
+    /// 0.9 s — so nothing real is delayed by treating a hold this short as a possible tap.
+    public static let tapMax: TimeInterval = 0.25
+
+    /// How long after one tap comes up the second may go down. Wispr Flow allows 0.5 s between
+    /// taps and Hex 0.3 s; this is the tighter one, because the dictation key is also AltGr and a
+    /// wide window turns two unrelated presses into a recording nobody asked for.
+    public static let doubleTapGap: TimeInterval = 0.30
+
+    /// How long after a lock engages the language modifier may still arrive.
+    private var lockSettleWindow: TimeInterval { max(0, alternateWindow - armDelay) }
+
+    /// The clock the hold machine reads. Injected so the double-tap timing can be tested against a
+    /// timeline instead of against how fast the test happened to run.
+    private let clock: @Sendable () -> CFAbsoluteTime
+
     /// - Parameter pollFlags: test seam only; the default is the measured-safe production read.
     public convenience init(armDelay: TimeInterval = 0.12, alternateWindow: TimeInterval = 0.40) {
         self.init(armDelay: armDelay, alternateWindow: alternateWindow, pollFlags: Self.pollSessionFlags)
@@ -674,8 +730,10 @@ public final class HotkeyMonitor: Sendable {
 
     init(armDelay: TimeInterval,
          alternateWindow: TimeInterval,
-         pollFlags: @escaping @Sendable () -> UInt64) {
+         pollFlags: @escaping @Sendable () -> UInt64,
+         clock: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }) {
         self.pollFlags = pollFlags
+        self.clock = clock
         self.armDelay = armDelay
         self.alternateWindow = alternateWindow
         // Unbounded on purpose. `.bufferingNewest` discards the OLDEST element (RECON §20), which here
@@ -745,10 +803,12 @@ public final class HotkeyMonitor: Sendable {
     ///   the hold, whose state is reported on `.pressed(alternate:)`. `nil` restores the strict
     ///   "held alone" rule for every modifier.
     /// - Parameter refine: the chord that opens the refine popup, or `nil` when that feature is off.
+    /// - Parameter lock: whether two quick taps of the key lock a recording on.
     public func start(
         key: HotkeyChoice,
         alternate: HotkeyModifier? = nil,
-        refine: RefineChord? = nil
+        refine: RefineChord? = nil,
+        lock: Bool = false
     ) throws {
         let binding = HotkeyBinding(key, alternate: alternate)
         let refineBinding = refine.flatMap { RefineChordBinding($0, dictationKey: key) }
@@ -765,6 +825,7 @@ public final class HotkeyMonitor: Sendable {
             s.binding = binding
             s.refine = refineBinding
             s.qualifierHeld = false
+            s.lockEnabled = lock
             if s.thread == nil {
                 // A fresh generation gets a fresh watchdog: without this reset, a monitor that died once
                 // and was correctly re-created after the grant arrived would never report a second death.
@@ -772,6 +833,10 @@ public final class HotkeyMonitor: Sendable {
                 s.holdStart = nil
                 s.armed = false
                 s.chorded = false
+                s.lastTapUp = nil
+                s.releaseDeferred = false
+                s.locked = false
+                s.ignoreNextUp = false
                 // A request left over from an `update()` made while stopped must not survive into a
                 // generation whose gate below already installs from the setting — a stale `.remove`
                 // would take out the tap the gate had just put in.
@@ -887,21 +952,28 @@ public final class HotkeyMonitor: Sendable {
     public func update(
         key: HotkeyChoice,
         alternate: HotkeyModifier? = nil,
-        refine: RefineChord? = nil
+        refine: RefineChord? = nil,
+        lock: Bool = false
     ) {
         let binding = HotkeyBinding(key, alternate: alternate)
         let refineBinding = refine.flatMap { RefineChordBinding($0, dictationKey: key) }
-        let outcome: (wasHolding: Bool, request: TriggerRequest, wake: CFRunLoop?) = state.withLock { s in
+        let outcome: (wasHolding: Bool, detached: Bool, request: TriggerRequest, wake: CFRunLoop?) = state.withLock { s in
             let changed = s.binding?.keyCode != binding.keyCode
+            // A recording nobody is holding is ended by the key it was started with. If that key
+            // has just changed, or locking has just been switched off, nothing can end it.
+            let detached = (changed || !lock) && (s.locked || s.releaseDeferred)
             s.binding = binding
             s.refine = refineBinding
+            s.lockEnabled = lock
+            if !lock { s.lastTapUp = nil }
             // The tracker is keyed to a mask that may just have changed, and a `true` carried across
             // a rebind would answer the ordering rule for the wrong modifier.
             s.qualifierHeld = false
             let wake = requestTriggerReconciliation(s)
-            return (changed && s.holdStart != nil, s.triggerRequest, wake)
+            return (changed && s.holdStart != nil, detached, s.triggerRequest, wake)
         }
         if outcome.wasHolding { abortHold(reason: .keyChanged) }
+        if outcome.detached { endDetachedRecording(emitting: true, why: "the key or the lock setting changed") }
         // The port must be created and invalidated on the thread that owns the run loop, so this is
         // the same request-and-wake plumbing the capture tap uses rather than a call from here.
         if let runLoop = outcome.wake { wake(runLoop) }
@@ -925,6 +997,9 @@ public final class HotkeyMonitor: Sendable {
     private func stop(tearingDownCapture: Bool) {
         // Aborting first guarantees a `.released` reaches the consumer before the tap goes away.
         if state.withLock({ $0.holdStart != nil }) { abortHold(reason: .tapDisabled) }
+        // The same guarantee for a recording no key is holding: with the tap gone, the press that
+        // would have stopped it can never be seen.
+        endDetachedRecording(emitting: true, why: "the monitor is stopping")
         // A suppressing tap that outlived its thread would keep swallowing the user's digits with
         // nothing left to deliver them to.
         if tearingDownCapture { endKeyCapture() }
@@ -1467,6 +1542,8 @@ public final class HotkeyMonitor: Sendable {
             s.shouldCapture = nil
             s.suppressing = false
             s.suppressedKeys.removeAll()
+            // A recording is open and wants Escape: the tap stays, serving that alone.
+            if s.escapeArmed { return nil }
             guard s.capture != nil else {
                 s.captureRequest = .none
                 return nil
@@ -1476,6 +1553,59 @@ public final class HotkeyMonitor: Sendable {
         }
         guard let runLoop else { return }
         wake(runLoop)
+    }
+
+    /// Swallow a plain Escape, and report it as `.cancelRecording`, for as long as `armed` is true.
+    ///
+    /// ## The third time something is swallowed, and why this one is allowed
+    ///
+    /// RECON amendment 13 says never suppress, and amendments 42 and 50 name the two exceptions.
+    /// This is a third, on the same footing as the first: it rides the *capture* tap, the one that
+    /// exists only while something on screen needs a keystroke kept away from the app underneath.
+    /// There it was the popup's digits; here it is Escape during a recording, which would otherwise
+    /// also close the dialog, leave the insert mode or abandon the message the user is dictating
+    /// into. Handy, FluidVoice, Wispr and Monologue all cancel on Escape, and Handy registers the
+    /// key only while recording for exactly this reason.
+    ///
+    /// The cost is bounded the same way: the tap is alive only between `true` and `false` — one
+    /// utterance — and it passes every keystroke but one shape straight through. Command and Control
+    /// are forbidden on that shape, so `⌥⌘Esc` still force-quits and `⌃Esc` still reaches whoever
+    /// owns it; Option and Shift are allowed, because one of them may be the dictation key or the
+    /// language modifier, held at that moment.
+    ///
+    /// Needs Accessibility, like every consuming tap. Without it the install fails, Escape reaches
+    /// the app as it always did, and a recording can still be cancelled from Edict's own menu.
+    public func setRecordingEscape(_ armed: Bool) {
+        let runLoop: CFRunLoop? = state.withLock { s in
+            guard s.escapeArmed != armed else { return nil }
+            s.escapeArmed = armed
+            if armed {
+                guard s.capture == nil, s.thread != nil, let runLoop = s.runLoop else { return nil }
+                s.captureRequest = .install
+                s.captureOutcome = nil
+                return runLoop
+            }
+            // The popup may still be up and using the tap for its own keys.
+            guard s.capture != nil, s.shouldCapture == nil else { return nil }
+            s.captureRequest = .remove
+            return s.runLoop
+        }
+        if let runLoop { wake(runLoop) }
+    }
+
+    /// Flags that stop an Escape from being taken as "cancel the recording".
+    private static let escapeForbiddenFlags: UInt64 =
+        UInt64(CGEventFlags.maskCommand.rawValue) | UInt64(CGEventFlags.maskControl.rawValue)
+
+    private static let escapeKeyCode: Int64 = 53   // kVK_Escape
+
+    /// Forget a locked or deferred recording without emitting anything.
+    ///
+    /// For the consumer that has ended the recording by some other route — the Stop button, the
+    /// duration ceiling, Escape. Without it the monitor would go on believing a recording was
+    /// locked on, and the next press of the key would be spent "stopping" nothing.
+    public func releaseLock() {
+        endDetachedRecording(emitting: false, why: "the consumer ended the recording")
     }
 
     /// Ask the tap thread to service a pending request now rather than on its next 0.25 s slice.
@@ -1598,12 +1728,27 @@ public final class HotkeyMonitor: Sendable {
                 return swallow ? nil : Unmanaged.passUnretained(event)
             }
 
-            let claim: (capture: Bool, suppress: Bool) = state.withLock { s in
-                guard let shouldCapture = s.shouldCapture, shouldCapture(keyCode, rawFlags) else {
-                    return (false, false)
+            let claim: (capture: Bool, suppress: Bool, cancel: Bool) = state.withLock { s in
+                // The panel first: while it is up, Escape closes it, and closing it is what ends a
+                // spoken instruction.
+                if let shouldCapture = s.shouldCapture, shouldCapture(keyCode, rawFlags) {
+                    if s.suppressing { s.suppressedKeys.insert(keyCode) }
+                    return (true, s.suppressing, false)
                 }
-                if s.suppressing { s.suppressedKeys.insert(keyCode) }
-                return (true, s.suppressing)
+                if s.escapeArmed, keyCode == Self.escapeKeyCode,
+                   rawFlags & Self.escapeForbiddenFlags == 0 {
+                    // Always swallowed, whatever `suppressing` says: that flag is the panel's.
+                    s.suppressedKeys.insert(keyCode)
+                    return (false, true, true)
+                }
+                return (false, false, false)
+            }
+            if claim.cancel {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                    Log.hotkey.info("escape during a recording; cancelling it")
+                    gestureContinuation.yield(.cancelRecording)
+                }
+                return nil
             }
             guard claim.capture else { return Unmanaged.passUnretained(event) }
             // Autorepeat is swallowed but not re-reported: the panel acted on the first press, and a
@@ -1654,6 +1799,7 @@ public final class HotkeyMonitor: Sendable {
         }
         // Either way we may have missed the key release.
         if state.withLock({ $0.holdStart != nil }) { abortHold(reason: .tapDisabled) }
+        endDetachedRecording(emitting: true, why: "the tap was dead")
     }
 
     // MARK: Event handling — tap thread only
@@ -1678,6 +1824,8 @@ public final class HotkeyMonitor: Sendable {
             // Critical: while the tap was down we may have missed the release, and a naive
             // implementation would record forever.
             if state.withLock({ $0.holdStart != nil }) { abortHold(reason: .tapDisabled) }
+            // And for a locked recording, the press that was meant to stop it.
+            endDetachedRecording(emitting: true, why: "the tap was disabled")
             return nil
 
         case .keyDown:
@@ -1687,14 +1835,19 @@ public final class HotkeyMonitor: Sendable {
             // A `.keyDown` carries the full modifier state too, and for a non-modifier hotkey (F13)
             // this event *is* the start of the hold — so without recording it here the arm sampler
             // would be looking at whatever modifier last toggled instead.
-            let down: (binding: HotkeyBinding?, refine: RefineChordBinding?) = state.withLock { s in
+            let down: (binding: HotkeyBinding?, refine: RefineChordBinding?, escape: Bool) = state.withLock { s in
                 s.lastObservedFlags = rawFlags
                 // Clearing only, never setting. A `.keyDown` reporting the qualifier bit CLEAR is
                 // proof it is not held, because RECON §9's incidental `maskSecondaryFn` can only
                 // ever add the bit (every arrow and fn-row keyDown carries it) — it can never
                 // remove one. So this direction is a free corrector and the other would be a lie.
                 if let mask = s.refine?.qualifierMask, rawFlags & mask == 0 { s.qualifierHeld = false }
-                return (s.binding, s.refine)
+                let escape = s.escapeArmed && keyCode == Self.escapeKeyCode
+                    && rawFlags & Self.escapeForbiddenFlags == 0
+                // Any other key between two taps means they were not a double tap: "⌥, e, ⌥" is
+                // somebody typing with AltGr.
+                if s.binding?.keyCode != keyCode { s.lastTapUp = nil }
+                return (s.binding, s.refine, escape)
             }
             // The discrete chord is recognised before the cancellation rule below, which would
             // otherwise see nothing but "a real key arrived during a hold".
@@ -1710,6 +1863,10 @@ public final class HotkeyMonitor: Sendable {
             }
             if let binding = down.binding, !binding.isModifier, keyCode == binding.keyCode {
                 if !isRepeat { beginHold() }
+            } else if down.escape {
+                // The capture tap owns this Escape and reports `.cancelRecording`. Whether or not
+                // the window server also shows it to this tap, it must not be read as a chord:
+                // that ends the hold with a `.released`, which *commits* what was said.
             } else {
                 // A real key during the hold means the user is typing a shortcut, not dictating.
                 cancelHoldIfAny(.chordedWithKey(keyCode))
@@ -1754,6 +1911,7 @@ public final class HotkeyMonitor: Sendable {
                 // abort a dictation the user is already speaking into.
                 if let refine = toggle.refine, refine.qualifierKeyCodes.contains(keyCode) { break }
                 // A *different* modifier toggled — Shift for a capital letter, Cmd for a shortcut.
+                state.withLock { $0.lastTapUp = nil }
                 cancelHoldIfAny(.chordedWithModifier(keyCode))
                 break
             }
@@ -1789,22 +1947,105 @@ public final class HotkeyMonitor: Sendable {
     }
 
     private func beginHold() {
-        let timer: CFRunLoopTimer? = state.withLock { s in
-            guard s.holdStart == nil else { return nil }   // ignore duplicate down reports
-            s.holdStart = CFAbsoluteTimeGetCurrent()
+        enum Begin {
+            case ignore
+            /// An ordinary hold: count down to arming.
+            case hold(CFRunLoopTimer?)
+            /// The press that ends a locked recording.
+            case stopLock(settle: (binding: HotkeyBinding, observed: UInt64)?)
+            /// The second tap, arriving while the first tap's recording is still open.
+            case lockDeferred(CFRunLoopTimer?)
+            /// The second tap, after a first tap too short to have opened anything.
+            case lockNow(HotkeyBinding, UInt64, settleNow: Bool, CFRunLoopTimer?)
+        }
+        let now = clock()
+        let settleWindow = lockSettleWindow
+        let begin: Begin = state.withLock { s in
+            guard s.holdStart == nil else { return .ignore }   // ignore duplicate down reports
+
+            if s.locked {
+                s.locked = false
+                s.ignoreNextUp = true
+                s.stage = .idle
+                var settle: (binding: HotkeyBinding, observed: UInt64)?
+                if !s.settled, let binding = s.binding { settle = (binding, s.lastObservedFlags) }
+                s.settled = false
+                if let timer = s.resources?.timer {
+                    CFRunLoopTimerSetNextFireDate(timer, Date.distantFuture.timeIntervalSinceReferenceDate)
+                }
+                return .stopLock(settle: settle)
+            }
+
+            if s.releaseDeferred {
+                // The recording the first tap opened simply carries on, with no key holding it.
+                s.releaseDeferred = false
+                s.locked = true
+                s.ignoreNextUp = true
+                s.lastTapUp = nil
+                s.stage = s.settled ? .idle : .lockSettling
+                return .lockDeferred(s.settled ? nil : s.resources?.timer)
+            }
+
+            if s.lockEnabled, let tap = s.lastTapUp, now - tap <= Self.doubleTapGap, let binding = s.binding {
+                s.lastTapUp = nil
+                s.locked = true
+                s.ignoreNextUp = true
+                s.chorded = false
+                // A collapsed window settles in the same step, as an ordinary hold does.
+                let settleNow = settleWindow <= 0
+                s.settled = settleNow
+                s.stage = settleNow ? .idle : .lockSettling
+                return .lockNow(binding, s.lastObservedFlags, settleNow: settleNow, s.resources?.timer)
+            }
+
+            s.lastTapUp = nil
+            s.ignoreNextUp = false
+            s.holdStart = now
             s.armed = false
             s.settled = false
             s.chorded = false
             s.stage = .arming
-            return s.resources?.timer
+            return .hold(s.resources?.timer)
         }
-        // The state above is set whether or not a timer exists. Only a monitor with live tap
-        // resources has one, and the hold machine has to be drivable without them — that is what
-        // lets `LateLocaleTests` walk a synthetic timeline through the real code instead of
-        // through a copy of it. A monitor with no timer simply never reaches its own deadlines.
-        guard let timer else { return }
-        CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + armDelay)
-        diagnosticContinuation.yield(.holdBegan)
+
+        switch begin {
+        case .ignore:
+            break
+
+        case .hold(let timer):
+            // The state above is set whether or not a timer exists. Only a monitor with live tap
+            // resources has one, and the hold machine has to be drivable without them — that is what
+            // lets `LateLocaleTests` walk a synthetic timeline through the real code instead of
+            // through a copy of it. A monitor with no timer simply never reaches its own deadlines.
+            guard let timer else { return }
+            CFRunLoopTimerSetNextFireDate(timer, now + armDelay)
+            diagnosticContinuation.yield(.holdBegan)
+
+        case .stopLock(let settle):
+            if let settle {
+                eventContinuation.yield(
+                    .alternateSettled(alternate: isAlternateHeld(settle.binding, observed: settle.observed)))
+            }
+            Log.hotkey.info("locked recording stopped by the dictation key")
+            eventContinuation.yield(.released)
+
+        case .lockDeferred(let timer):
+            if let timer { CFRunLoopTimerSetNextFireDate(timer, now + settleWindow) }
+            Log.hotkey.info("double tap: recording locked on")
+            gestureContinuation.yield(.recordingLocked)
+
+        case .lockNow(let binding, let observed, let settleNow, let timer):
+            let alternate = isAlternateHeld(binding, observed: observed)
+            // No arm delay: the first tap was the proof that this is deliberate.
+            eventContinuation.yield(.pressed(alternate: alternate))
+            if settleNow {
+                eventContinuation.yield(.alternateSettled(alternate: alternate))
+            } else if let timer {
+                CFRunLoopTimerSetNextFireDate(timer, now + settleWindow)
+            }
+            Log.hotkey.info("double tap: recording started and locked on")
+            gestureContinuation.yield(.recordingLocked)
+        }
     }
 
     /// The one timer callback for both of a hold's deadlines. Dispatches on `TapState.stage`.
@@ -1825,12 +2066,38 @@ public final class HotkeyMonitor: Sendable {
     /// Beyond `alternateWindow` the modifier really is inert: the framework fixes the locale for the
     /// whole utterance, so past the point where the analyzer exists there is nothing left to change.
     private func timerFired() {
-        enum Next { case none, arm(HotkeyBinding, UInt64, CFAbsoluteTime), settle(HotkeyBinding, UInt64) }
+        enum Next {
+            case none
+            case arm(HotkeyBinding, UInt64, CFAbsoluteTime)
+            case settle(HotkeyBinding, UInt64)
+            /// No second tap came: the short hold's `.released` is paid now.
+            case finishDeferred(settle: (binding: HotkeyBinding, observed: UInt64)?)
+        }
 
         let next: Next = state.withLock { s in
+            // The two stages that outlive the physical hold are answered first: neither has a
+            // `holdStart`, which is what the guard below requires.
+            switch s.stage {
+            case .deferring:
+                guard s.releaseDeferred else { return .none }
+                s.releaseDeferred = false
+                s.stage = .idle
+                var owed: (binding: HotkeyBinding, observed: UInt64)?
+                if !s.settled, let binding = s.binding { owed = (binding, s.lastObservedFlags) }
+                s.settled = false
+                return .finishDeferred(settle: owed)
+            case .lockSettling:
+                guard s.locked, !s.settled, let binding = s.binding else { return .none }
+                s.settled = true
+                s.stage = .idle
+                return .settle(binding, s.lastObservedFlags)
+            case .idle, .arming, .settling:
+                break
+            }
+
             guard let start = s.holdStart, !s.chorded, let binding = s.binding else { return .none }
             switch s.stage {
-            case .idle:
+            case .idle, .deferring, .lockSettling:
                 return .none
             case .arming:
                 guard !s.armed else { return .none }
@@ -1878,6 +2145,14 @@ public final class HotkeyMonitor: Sendable {
                 alternate=\(alternate, privacy: .public)
                 """)
             eventContinuation.yield(.alternateSettled(alternate: alternate))
+
+        case .finishDeferred(let settle):
+            if let settle {
+                eventContinuation.yield(
+                    .alternateSettled(alternate: isAlternateHeld(settle.binding, observed: settle.observed)))
+            }
+            Log.hotkey.debug("no second tap; the short hold is released")
+            eventContinuation.yield(.released)
         }
     }
 
@@ -1903,15 +2178,51 @@ public final class HotkeyMonitor: Sendable {
     }
 
     private func endHold() {
-        enum Ending { case none, released(TimeInterval), tooShort(TimeInterval) }
+        enum Ending { case none, released(TimeInterval), tooShort(TimeInterval), deferred(TimeInterval) }
         // The settle, if this release beat the window to it. Sampled inside the same lock step that
         // tears the hold down, so a window closing on the tap thread and a release arriving on it
         // cannot both emit one.
         var settle: (binding: HotkeyBinding, observed: UInt64)?
+        let now = clock()
         let ending: Ending = state.withLock { s in
+            if s.holdStart == nil, s.ignoreNextUp {
+                // The release of a press that was a command rather than a hold.
+                s.ignoreNextUp = false
+                if s.locked, !s.settled, let binding = s.binding {
+                    // The tap that locked the recording has come up before the language window
+                    // closed. The modifier held now is the decision, exactly as it is for an
+                    // ordinary hold shorter than the window.
+                    s.settled = true
+                    s.stage = .idle
+                    settle = (binding, s.lastObservedFlags)
+                    if let timer = s.resources?.timer {
+                        CFRunLoopTimerSetNextFireDate(timer, Date.distantFuture.timeIntervalSinceReferenceDate)
+                    }
+                }
+                return .none
+            }
             guard let start = s.holdStart else { return .none }
-            let held = CFAbsoluteTimeGetCurrent() - start
+            let held = now - start
             let wasArmed = s.armed
+
+            if s.lockEnabled, !s.chorded, held < Self.tapMax {
+                if wasArmed {
+                    // A tap long enough to have opened the microphone. Keep its recording open for
+                    // `doubleTapGap`: a second tap makes it the locked recording, and with none the
+                    // timer pays the `.released` this would have emitted. Not settled here — the
+                    // language modifier may be arriving with the second tap.
+                    s.holdStart = nil
+                    s.armed = false
+                    s.chorded = false
+                    s.releaseDeferred = true
+                    s.stage = .deferring
+                    if let timer = s.resources?.timer {
+                        CFRunLoopTimerSetNextFireDate(timer, now + Self.doubleTapGap)
+                    }
+                    return .deferred(held)
+                }
+                s.lastTapUp = now
+            }
             if wasArmed, !s.settled, let binding = s.binding {
                 s.settled = true
                 settle = (binding, s.lastObservedFlags)
@@ -1947,7 +2258,40 @@ public final class HotkeyMonitor: Sendable {
         case .tooShort(let held):
             // Never armed, so no `.pressed` was emitted and nothing needs stopping.
             diagnosticContinuation.yield(.cancelled(.tooShort(held)))
+        case .deferred(let held):
+            Log.hotkey.debug("short hold up after \(Int(held * 1000)) ms; waiting for a second tap")
         }
+    }
+
+    /// End a recording that no key is holding — one locked on, or one whose release is being held
+    /// back — and pay the `.released` it owes when `emitting`.
+    ///
+    /// The counterpart of `abortHold` for the two states a physical hold is not part of. Every path
+    /// that aborts a hold because the key's release may never be seen calls this as well, for the
+    /// same reason: a locked recording is ended by a key press, and a dead tap cannot see one.
+    private func endDetachedRecording(emitting: Bool, why: String) {
+        var settle: (binding: HotkeyBinding, observed: UInt64)?
+        let wasDetached: Bool = state.withLock { s in
+            guard s.locked || s.releaseDeferred else { return false }
+            if !s.settled, let binding = s.binding { settle = (binding, s.lastObservedFlags) }
+            s.locked = false
+            s.releaseDeferred = false
+            s.settled = false
+            s.lastTapUp = nil
+            s.stage = .idle
+            if let timer = s.resources?.timer {
+                CFRunLoopTimerSetNextFireDate(timer, Date.distantFuture.timeIntervalSinceReferenceDate)
+            }
+            return true
+        }
+        guard wasDetached else { return }
+        Log.hotkey.notice("detached recording ended: \(why, privacy: .public)")
+        guard emitting else { return }
+        if let settle {
+            eventContinuation.yield(
+                .alternateSettled(alternate: isAlternateHeld(settle.binding, observed: settle.observed)))
+        }
+        eventContinuation.yield(.released)
     }
 
     private func cancelHoldIfAny(_ reason: HotkeyCancelReason) {
@@ -2011,9 +2355,25 @@ public final class HotkeyMonitor: Sendable {
         let monitor: HotkeyMonitor
 
         /// Bind a key and a language modifier, as `start(key:alternate:refine:)` would.
-        func bind(_ key: HotkeyChoice, alternate: HotkeyModifier?) {
-            monitor.state.withLock { $0.binding = HotkeyBinding(key, alternate: alternate) }
+        func bind(_ key: HotkeyChoice, alternate: HotkeyModifier?, lock: Bool = false) {
+            monitor.state.withLock {
+                $0.binding = HotkeyBinding(key, alternate: alternate)
+                $0.lockEnabled = lock
+            }
         }
+
+        /// Another key went down, as the tap's `.keyDown` branch records it.
+        func otherKeyDown() {
+            monitor.state.withLock { $0.lastTapUp = nil }
+            monitor.cancelHoldIfAny(.chordedWithKey(0))
+        }
+
+        /// Whether a recording is locked on, and whether a short hold's release is being held back.
+        var isLocked: Bool { monitor.state.withLock { $0.locked } }
+        var isDeferring: Bool { monitor.state.withLock { $0.releaseDeferred } }
+
+        /// The tap died, or the monitor is stopping, with a recording nobody is holding.
+        func endDetached() { monitor.endDetachedRecording(emitting: true, why: "test") }
 
         /// A `.flagsChanged` arrived carrying this complete modifier state.
         func flagsChanged(to rawFlags: UInt64) {

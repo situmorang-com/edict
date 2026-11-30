@@ -63,9 +63,13 @@ enum RefinePopupMetrics {
 struct RefinePopupView: View {
 
     let state: RefinePopupState
+    /// Whether key 4, SAY, is offered. Off when spoken commands are switched off.
+    var offersSpeak = false
     /// Called when a row is clicked. Keys arrive through the event tap instead, so this is the
     /// mouse's path to the same door.
     let choose: (RefinementAction) -> Void
+    /// The mouse's path to SAY.
+    var speak: () -> Void = {}
 
     var body: some View {
         PanelSurface(
@@ -78,6 +82,8 @@ struct RefinePopupView: View {
                 switch state {
                 case .choosing: chooser
                 case .working(let action): WorkingRow(action: action)
+                case .listening(let hint): listening(hint)
+                case .commanding(let instruction): CommandingRow(instruction: instruction)
                 case .failed(let sentence): failure(sentence)
                 }
             }
@@ -101,12 +107,37 @@ struct RefinePopupView: View {
             ForEach(RefinementAction.allCases) { action in
                 KeyRow(action: action, isLatched: false) { choose(action) }
             }
+            if offersSpeak {
+                SpeakKey(isLatched: false, press: speak)
+            }
             // Printed at full strength, not at `D.opacity.ghost`: this is the only place the user
             // is told how to get out, so it is nomenclature, not decoration. The tiny weight is
             // what makes it recede.
             SilkscreenLabel("Esc cancels", weight: .tiny)
                 .padding(.top, D.space.xxs)
         }
+    }
+
+    // MARK: Listening
+
+    /// Waiting for the instruction. The key the user has to hold is in the sentence, because the panel
+    /// cannot take a keystroke itself and the dictation key is the only way in.
+    private func listening(_ hint: String) -> some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            SpeakKey(isLatched: true, press: {})
+            RecessedWell(fill: .list, radius: D.radius.well, inset: D.space.wellInset) {
+                Text(hint)
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textPrimary)
+                    .lineLimit(RefinePopupMetrics.sentenceLines)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: RefinePopupMetrics.contentWidth)
+            SilkscreenLabel("Esc cancels", weight: .tiny)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(hint)
     }
 
     // MARK: Failure
@@ -186,6 +217,64 @@ private struct KeyRow: View {
     /// Falls back to 0 only if an action is somehow outside `allCases`, which cannot happen; a
     /// crash here would take down the popup over somebody else's document.
     private var digit: Int { RefinePopupSession.digit(for: action) ?? 0 }
+}
+
+// MARK: - Speak
+
+/// Key 4: say what to do with the selection. Same cap as the actions, so the panel reads as one bank.
+private struct SpeakKey: View {
+
+    let isLatched: Bool
+    let press: () -> Void
+
+    var body: some View {
+        Button(action: press) {
+            HStack(spacing: D.space.sm) {
+                Text("\(RefinePopupSession.speakDigit)")
+                    .typeStyle(D.type.silkscreen)
+                    .frame(width: RefinePopupMetrics.digitWidth, alignment: .center)
+                SeamDivider(.vertical)
+                    .frame(height: RefinePopupMetrics.legendSeamHeight)
+                Text("SAY")
+                    .frame(width: RefinePopupMetrics.legendWidth, alignment: .leading)
+            }
+        }
+        .buttonStyle(TapeButtonStyle(role: .neutral, size: .standard, isLatched: isLatched, minWidth: nil))
+        .focusEffectDisabled()
+        .allowsHitTesting(!isLatched)
+        .accessibilityLabel("Say a command, key \(RefinePopupSession.speakDigit)")
+        .accessibilityHint("Hold the dictation key and say what to do with the selected text.")
+        .accessibilityAddTraits(isLatched ? .isSelected : [])
+    }
+}
+
+/// The model working on a spoken instruction, with the instruction printed so the user can see what
+/// was heard before the text changes.
+private struct CommandingRow: View {
+
+    let instruction: String
+    @State private var began = Date.now
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            SpeakKey(isLatched: true, press: {})
+            Text("\u{201C}\(instruction)\u{201D}")
+                .typeStyle(D.type.explain)
+                .foregroundStyle(D.color.textPrimary)
+                .lineLimit(RefinePopupMetrics.sentenceLines)
+                .frame(width: RefinePopupMetrics.contentWidth, alignment: .leading)
+            HStack(spacing: D.space.sm) {
+                SilkscreenLabel("Working")
+                Spacer(minLength: D.space.xs)
+                TimelineView(.animation(minimumInterval: RefinePopupMetrics.counterTickInterval)) { context in
+                    SegmentCounter(.elapsed(context.date.timeIntervalSince(began)), scale: .tiny, seated: true)
+                }
+            }
+            .frame(width: RefinePopupMetrics.contentWidth, alignment: .leading)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Working on: \(instruction)")
+    }
 }
 
 // MARK: - Working

@@ -101,6 +101,12 @@ public struct CaptureStats: Sendable, Hashable {
     /// Longest observed time spent inside the tap block, nanoseconds. Sanity check only: the
     /// budget is one buffer period, i.e. ≥100 ms.
     public var maxTapWorkNanos: UInt64 = 0
+    /// The loudest single sample of the utterance so far, in dBFS. −140 until a buffer arrives.
+    ///
+    /// What tells a microphone that is delivering nothing from a quiet room: RECON §19 measured a
+    /// quiet room at −61…−48 dBFS RMS, while a muted, unplugged or wrongly routed input delivers
+    /// exact zeros, which read as the −140 floor. See `MicrophoneHealth`.
+    public var maxPeakDBFS: Float = -140
 
     public init() {}
 
@@ -113,6 +119,54 @@ public enum AudioError: Error, Sendable {
     case engineStartFailed(String)
     case noInputDevice
     case converterUnavailable
+}
+
+// MARK: - Microphone health
+
+/// Whether the microphone is actually delivering audio, as opposed to merely having been opened.
+///
+/// The key going down and the microphone being live are not the same moment, and with Bluetooth
+/// earphones the gap is long enough to lose the first words. So the HUD's "listening" follows the
+/// first buffer rather than the key (Handy plays its start chime on the same evidence), and two
+/// failures that used to look like a model that heard nothing are named for what they are.
+///
+/// Pure: a function of three numbers the capture layer already counts.
+public enum MicrophoneHealth: Sendable, Hashable {
+    /// The engine has started and no buffer has arrived yet. Normal for the first 100–400 ms —
+    /// that is the tap's own period (RECON §19).
+    case opening
+    /// Buffers are arriving and at least one of them was not silence.
+    case live
+    /// Nothing has arrived for longer than any tap period accounts for.
+    case noAudio
+    /// Buffers are arriving and every sample in every one of them is zero: a hardware mute switch,
+    /// an input whose level is at nothing, or a device that is connected and dead.
+    case silent
+
+    /// After this long with no buffer at all, something is wrong. Two and a half times the longest
+    /// tap period `installTap` is clamped to.
+    public static let noAudioAfter: TimeInterval = 1.0
+    /// How long of nothing-but-zeros before saying so. Long enough that a pause before the first
+    /// word cannot trip it — a pause in a real room is never exact zeros anyway.
+    public static let silentAfter: TimeInterval = 1.5
+    /// Below this the input is digital silence, not a quiet room. 16-bit audio bottoms out near
+    /// −96 dBFS; the quietest room RECON measured sat at −61.
+    public static let silenceCeilingDBFS: Float = -90
+
+    public static func assess(tapBuffers: Int, maxPeakDBFS: Float, elapsed: TimeInterval) -> MicrophoneHealth {
+        guard tapBuffers > 0 else { return elapsed >= noAudioAfter ? .noAudio : .opening }
+        if maxPeakDBFS < silenceCeilingDBFS, elapsed >= silentAfter { return .silent }
+        return .live
+    }
+
+    /// One sentence for the HUD, or `nil` when there is nothing to say.
+    public var warning: String? {
+        switch self {
+        case .opening, .live: nil
+        case .noAudio: "The microphone has not delivered any audio yet."
+        case .silent: "The microphone is sending silence. Check its mute switch and the input level."
+        }
+    }
 }
 
 // MARK: - Format resolution
@@ -520,8 +574,13 @@ final class CaptureNode: @unchecked Sendable {
 
         // Never yield or retain the tap's own buffer — always the converter's output, which is a
         // buffer we allocated (RECON, "COPY QUESTION, DEFINITIVE ANSWER").
+        let peakDBFS = audioDBFS(peak)
         guard let converted = Self.convert(buffer, converter: converter, target: analyzerFormat) else {
-            shared.stats.withLock { $0.conversionFailures += 1; $0.tapBuffers += 1 }
+            shared.stats.withLock {
+                $0.conversionFailures += 1
+                $0.tapBuffers += 1
+                $0.maxPeakDBFS = max($0.maxPeakDBFS, peakDBFS)
+            }
             return
         }
 
@@ -540,6 +599,7 @@ final class CaptureNode: @unchecked Sendable {
 
         shared.stats.withLock { stats in
             stats.tapBuffers += 1
+            stats.maxPeakDBFS = max(stats.maxPeakDBFS, peakDBFS)
             stats.maxTapWorkNanos = max(stats.maxTapWorkNanos, finished - started)
             switch result {
             case .enqueued:

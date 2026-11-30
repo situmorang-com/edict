@@ -421,21 +421,48 @@ struct HUDContent: View {
         tail.inlinePresentationIntent = .emphasized
 
         let combined = committed + tail
+        // A microphone that is delivering nothing outranks everything else this well could say:
+        // there is no text to show, and "Speak now" over a dead input is the app lying. Full ink,
+        // not ghosted — this is the one line here that is a statement rather than a prompt.
+        if model.phase.isCapturing, let warning = model.microphoneHealth.warning {
+            var sentence = AttributedString(warning)
+            sentence.foregroundColor = D.color.displayInk
+            return sentence
+        }
         if combined.characters.isEmpty {
-            var placeholder = AttributedString(placeholderText)
+            var placeholder = AttributedString(Self.placeholder(
+                phase: model.phase,
+                locked: model.recordingLocked,
+                stopGlyph: model.settings.hotkey.glyph,
+                languageReason: model.activeLocaleReason
+            ))
             placeholder.foregroundColor = D.color.displayInk.opacity(D.opacity.ghost)
             return placeholder
         }
         return combined
     }
 
-    private var placeholderText: String {
-        switch model.phase {
-        case .arming: return "Listening…"
-        case .listening: return "Speak now"
-        case .transcribing: return "Finishing…"
-        case .refining: return "Cleaning up…"
-        case .injecting: return "Inserting…"
+    /// What the empty text well says. Static and pure so the wording is tested rather than read.
+    ///
+    /// `.arming` used to say "Listening…", which was the one thing it was not: that phase is the
+    /// gap between the key going down and the first samples arriving, and on a Bluetooth microphone
+    /// it is long enough to lose a word to.
+    static func placeholder(
+        phase: DictationPhase,
+        locked: Bool,
+        stopGlyph: String,
+        languageReason: String?
+    ) -> String {
+        switch phase {
+        case .arming:
+            return "Opening the microphone\u{2026}"
+        case .listening:
+            if locked { return "Locked on. Press \(stopGlyph) again to stop." }
+            if let languageReason { return "Speak now \u{00B7} \(languageReason)" }
+            return "Speak now"
+        case .transcribing: return "Finishing\u{2026}"
+        case .refining: return "Cleaning up\u{2026}"
+        case .injecting: return "Inserting\u{2026}"
         case .idle, .error: return ""
         }
     }

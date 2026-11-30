@@ -329,6 +329,12 @@ public final class AppModel {
     /// comparison so a view can style the badge without knowing what the two locales are.
     public private(set) var activeLocaleIsSecondary: Bool = false
 
+    /// Why the utterance in flight is in the language it is in, when the answer is not simply "it is
+    /// the dictation language" — an app that starts in the second one, or the modifier. `nil`
+    /// otherwise. A language chosen by a rule the user set weeks ago has to say so, or it reads as
+    /// the app guessing.
+    public private(set) var activeLocaleReason: String?
+
     /// False when the language shortcut is configured but the engine could not prepare it — an
     /// unsupported identifier, a failed reservation, or assets that are not on disk yet. The modifier
     /// silently does nothing in that state, so the UI has to be able to say so.
@@ -352,6 +358,24 @@ public final class AppModel {
 
     /// The transcript just produced, so a view can flash it without re-querying history.
     public private(set) var lastTranscript: Transcript?
+
+    /// Dictionary rules offered because the user replaced a word the engine was unsure of.
+    ///
+    /// In memory only. The words in here were read out of another app's text field, and the rule in
+    /// `CLAUDE.md` is that such text is never written down — so a suggestion that is neither
+    /// accepted nor dismissed simply stops existing when Edict quits.
+    public private(set) var ruleSuggestions: [RuleSuggestion] = []
+
+    /// More than this and the oldest is dropped: a list nobody is answering should not grow.
+    static let maxRuleSuggestions = 8
+
+    /// Whether the microphone is delivering audio for the recording in flight. `.opening` until the
+    /// first buffer arrives, which is also when `phase` moves from `.arming` to `.listening`.
+    public private(set) var microphoneHealth: MicrophoneHealth = .opening
+
+    /// True while the recording in flight was locked on with a double tap, so the HUD can say that
+    /// nothing is holding it open and how to stop it.
+    public private(set) var recordingLocked: Bool = false
 
     /// False when the global hotkey is not actually live — denied Input Monitoring, a stripped
     /// event mask, or a tap the window server killed. The one thing a user needs told about
@@ -537,10 +561,13 @@ public final class AppModel {
             // only moment the wrong language is still free to fix. With one language configured it
             // stays plain "Listening": a badge that can never change indicates nothing, which is the
             // same argument `AppModel.tagCode` makes about `EN` against `EN`.
+            let word = recordingLocked
+                ? "Locked on — press \(settings.hotkey.glyph) to stop"
+                : "Listening"
             guard secondaryLocaleReady, settings.effectiveSecondaryLocaleIdentifier != nil else {
-                return "Listening"
+                return word
             }
-            return "Listening (\(localeBadge))"
+            return "\(word) (\(localeBadge))"
         case .transcribing: return "Transcribing"
         case .refining: return "Cleaning the text up"
         case .injecting: return "Inserting text"
@@ -557,7 +584,7 @@ public final class AppModel {
             return .needsPermission(missing.title)
         }
         if !hotkeyLive { return .needsPermission(PermissionKind.inputMonitoring.title) }
-        return Self.condition(for: phase, notice: notice)
+        return Self.condition(for: phase, notice: notice, locked: recordingLocked)
     }
 
     /// The condition a phase-and-notice pair earns, once everything that outranks both has passed.
@@ -568,7 +595,8 @@ public final class AppModel {
     /// precedence over the phase actually lives, and `NoticeSurfaceTests` asserts it here.
     nonisolated static func condition(
         for phase: DictationPhase,
-        notice: DictationNotice?
+        notice: DictationNotice?,
+        locked: Bool = false
     ) -> StatusReadout.Condition {
         // The notice outranks the phase: a report on the utterance that just ended is news, and
         // `.idle`'s "Ready" over the top of it would be the channel saying nothing happened. The
@@ -579,7 +607,7 @@ public final class AppModel {
         switch phase {
         case .idle: return .ready
         case .arming: return .armed
-        case .listening: return .listening
+        case .listening: return locked ? .locked : .listening
         case .transcribing: return .transcribing
         case .refining: return .refining
         case .injecting: return .injecting
@@ -611,7 +639,22 @@ public final class AppModel {
         loginItem.refresh()
         await refreshLearnedPolicies()
         await controller.bootstrap()
+        storesLoaded = true
+        if !importsAwaitingLoad.isEmpty {
+            let held = importsAwaitingLoad
+            importsAwaitingLoad = []
+            enqueueImports(held)
+        }
     }
+
+    /// True once history and the dictionary have been read from disk.
+    ///
+    /// `bootstrap` runs from the main window's `.task`, and a file opened from the Finder can reach
+    /// `enqueueImports` before that. An import that finished first would append to an empty
+    /// in-memory history and save it over `history.json`, keeping only itself. So files that arrive
+    /// early are held here and queued once the stores are loaded.
+    private var storesLoaded = false
+    private var importsAwaitingLoad: [URL] = []
 
 
     /// Called from `applicationWillTerminate`. Flushing matters: both stores debounce their writes,
@@ -624,6 +667,8 @@ public final class AppModel {
         stopTickers()
         show(notice: nil)
         controller.shutdown()
+        // A Whisper import runs as a separate process for minutes; without this it outlives Edict.
+        MeetingTool.stopAllRuns()
         history.flushPendingSave()
         dictionary.flushPendingSave()
     }
@@ -659,6 +704,20 @@ public final class AppModel {
     /// The pane switch is not decoration: a file dropped while the dictionary pane is showing would
     /// otherwise vanish into a queue the user has no reason to look for, and the one thing they need
     /// to know — that the transcript goes to history and **not** to their cursor — is printed there.
+    /// `enqueueImports` for the two routes that can run before the main window has bootstrapped
+    /// the stores: a file opened from the Finder or the Dock, and File › Open. A drop on the window
+    /// cannot, because the window's appearance is what bootstraps.
+    public func enqueueImportsOnceLoaded(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard storesLoaded else {
+            importsAwaitingLoad += urls
+            pane = .imports
+            Task { await bootstrap() }
+            return
+        }
+        enqueueImports(urls)
+    }
+
     public func enqueueImports(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         // `nil` means "inherit the dictation language, now, and freeze it onto each row" — see
@@ -698,7 +757,7 @@ public final class AppModel {
 
     /// Open the file picker, then queue whatever was chosen.
     public func pickImports() {
-        enqueueImports(MediaOpenPanel.pick())
+        enqueueImportsOnceLoaded(MediaOpenPanel.pick())
     }
 
     /// The queue as the pane draws it.
@@ -740,10 +799,17 @@ public final class AppModel {
     /// lost a section. What failed is a sentence in the row's warning when the job ends, not a word
     /// squeezed into a running counter.
     private func note(for item: ImportQueue.Item) -> String? {
-        guard item.id == importQueue.runningItemID,
-              case .transcribingSections(let done, let total) = importQueue.runningPhase,
-              total > 0 else { return nil }
-        return "Two languages per section — \(done) of \(total) passes"
+        guard item.id == importQueue.runningItemID else { return nil }
+        switch importQueue.runningPhase {
+        case .transcribingSections(let done, let total) where total > 0:
+            return "Two languages per section — \(done) of \(total) passes"
+        case .meeting(let step):
+            // The Whisper method takes minutes where Apple's model takes seconds, so the row says
+            // which one is running and what it is doing, and the bar stays an estimate.
+            return step
+        default:
+            return nil
+        }
     }
 
     private func rowState(for item: ImportQueue.Item) -> ImportQueueRow.State {
@@ -824,6 +890,7 @@ public final class AppModel {
         if !newPhase.isActive {
             activeLocaleIdentifier = nil
             activeLocaleIsSecondary = false
+            activeLocaleReason = nil
         }
         // A new utterance takes any standing notice away, whatever is left of its dwell: the report
         // describes the dictation that just ended, and leaving it up would have the HUD talking about
@@ -842,10 +909,12 @@ public final class AppModel {
     }
 
     /// The language chosen for the utterance that is starting. Set at key-down, before any audio.
-    func apply(activeLocale identifier: String?, isSecondary: Bool) {
-        guard activeLocaleIdentifier != identifier || activeLocaleIsSecondary != isSecondary else { return }
+    func apply(activeLocale identifier: String?, isSecondary: Bool, reason: String? = nil) {
+        guard activeLocaleIdentifier != identifier || activeLocaleIsSecondary != isSecondary
+                || activeLocaleReason != reason else { return }
         activeLocaleIdentifier = identifier
         activeLocaleIsSecondary = isSecondary
+        activeLocaleReason = reason
     }
 
     func apply(secondaryLocaleReady ready: Bool) {
@@ -878,6 +947,44 @@ public final class AppModel {
     func apply(modelState newState: ModelState) {
         guard modelState != newState else { return }
         modelState = newState
+    }
+
+    func offer(_ suggestions: [RuleSuggestion]) {
+        guard !suggestions.isEmpty else { return }
+        var list = ruleSuggestions
+        for suggestion in suggestions
+        where !list.contains(where: { $0.heard == suggestion.heard && $0.typed == suggestion.typed }) {
+            list.append(suggestion)
+        }
+        if list.count > Self.maxRuleSuggestions { list.removeFirst(list.count - Self.maxRuleSuggestions) }
+        ruleSuggestions = list
+    }
+
+    /// Make the suggestion a dictionary entry. This is the moment the words are written down, and
+    /// it happens because the user asked for it.
+    public func accept(_ suggestion: RuleSuggestion) {
+        dictionary.add(DictionaryEntry(kind: suggestion.entryKind, note: "Suggested from a correction"))
+        ruleSuggestions.removeAll { $0.id == suggestion.id }
+    }
+
+    public func dismiss(_ suggestion: RuleSuggestion) {
+        ruleSuggestions.removeAll { $0.id == suggestion.id }
+    }
+
+    /// A report from the controller that is not about the phase: a redo that could not replace the
+    /// first reading, a meeting recording that stopped.
+    func post(notice: DictationNotice) {
+        show(notice: notice)
+    }
+
+    func apply(microphoneHealth health: MicrophoneHealth) {
+        guard microphoneHealth != health else { return }
+        microphoneHealth = health
+    }
+
+    func apply(recordingLocked locked: Bool) {
+        guard recordingLocked != locked else { return }
+        recordingLocked = locked
     }
 
     func apply(hotkeyLive live: Bool) {

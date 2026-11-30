@@ -110,9 +110,10 @@ struct QualityNotice: View {
     /// 0. Naming a Whisper-based tool is the only true thing left to say, and saying nothing at all
     /// would leave the user to try each switch in turn.
     static let alternative = """
-        Nothing in Edict's settings changes this — it is what the on-device models do with distant \
-        or overlapping speech. Recordings like this need a Whisper-class model, which Edict does \
-        not ship.
+        Nothing in Edict's settings changes what Apple's on-device models do with distant or \
+        overlapping speech. Recordings like this need a Whisper-class model. Edict does not ship \
+        one; with the transcribe-meeting tool installed it runs one for files, under Import in \
+        Settings.
         """
 
     private static func spokenVerdict(_ quality: RecognitionQuality) -> String {

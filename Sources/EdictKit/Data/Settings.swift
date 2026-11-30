@@ -118,6 +118,14 @@ public final class Settings {
         /// because it is measurably better at the job — 4.2 % word error against 10.1 % and 66x
         /// realtime against 15x on the same 377 s file. See `SpeechEngine.build`.
         public static let importUsesGeneralModel = true
+        /// **On**, and a no-op on any Mac without the `transcribe-meeting` tool installed.
+        ///
+        /// It trades speed for the recordings Apple's models cannot read at all (CONTRACTS
+        /// amendment 37). Measured by the tool's author on a 2 h 19 min mixed Indonesian/English
+        /// meeting, far-field: about 42 minutes, against under 3 for the model above. On by default
+        /// because the user of this build asked for file imports to work this way; off returns every
+        /// import to Apple's models.
+        public static let importUsesMeetingMethod = true
         /// **Off**, and it stays off unless the user asks for it.
         ///
         /// Measured cost: **4.3–5.1x the wall clock** of a single pass (0.29 s → 1.25 s on a
@@ -152,7 +160,58 @@ public final class Settings {
         /// value and the measurements behind it (which slash chords type a character; `fn` invisible
         /// on non-Apple keyboards; no collision with Karabiner or Alfred) stay in one file.
         public static let refineSelectionChord = RefineChord.default
+        /// **On.** It costs nothing anyone can notice — a handful of Accessibility reads in the twenty
+        /// seconds after an insertion — and it stores only counts, never text. See `EditWatcher`.
+        public static let measureEditRate = true
+        /// **On.** It adds one key to a popup the user already opened on purpose, and does nothing
+        /// until that key is pressed.
+        public static let spokenCommandsEnabled = true
         public static let historyLimit = 5000
+
+        // ── Added with the comparison work (docs/COMPARISON-dictation-apps.md) ──────────────────
+        // Each of these is a switch because none has been through the measured edit rate yet. The
+        // ones that are on add a capability or replace a guess with evidence; the ones that are
+        // off press a key for the user, change system state, or read more than the field in focus.
+
+        /// **On.** Adds a missing space and lowers a capital when a dictation continues a sentence
+        /// already in the field. Changes nothing where the field cannot be read. See `CaretFit`.
+        public static let fitToCaret = true
+        /// **On.** Puts the user's clipboard back when the target app has read the dictation rather
+        /// than 400 ms later, and stops calling it a paste when nothing read it. See `PasteReceipt`.
+        public static let restoreClipboardOnRead = true
+        /// **On.** Tap the dictation key twice to keep recording without holding it.
+        public static let doubleTapLock = true
+        /// **On.** Escape discards a recording in progress, from any app, and is swallowed only
+        /// while one is open.
+        public static let escapeCancels = true
+        public static let pasteLastEnabled = true
+        public static let pasteLastChord = GlobalChord.controlOptionV
+        /// **On.** Keeps the samples of the last dictation in memory — never on disk — so it can be
+        /// read again in the other language.
+        public static let redoEnabled = true
+        public static let redoChord = GlobalChord.controlOptionL
+        /// **On.** Says so in the HUD when the microphone has delivered nothing but silence.
+        public static let warnWhenMicSilent = true
+        /// **Off.** Changes the volume of the whole Mac for the length of a recording.
+        public static let quietOtherAudio = QuietAudioMode.off
+        /// **On.** With the lid shut the built-in microphone is under it; skip it when something
+        /// else is on the priority list.
+        public static let skipBuiltInMicWhenLidClosed = true
+        /// **Off.** A wrong Return sends a message.
+        public static let sendPhraseEnabled = false
+        public static let sendPhrases = ["send it", "kirim sekarang"]
+        /// **On.** Offers a dictionary rule when the user replaces a word the engine was unsure of.
+        /// Nothing is stored unless the offer is accepted.
+        public static let suggestRulesFromEdits = true
+        /// **Off.** Reads the names on screen in the focused window to bias the engine for one
+        /// utterance. Off because it reads more than the field in focus.
+        public static let screenBiasing = false
+        /// **Off.** Reads each pause-separated stretch of a dictation in both languages and keeps
+        /// the better one. Costs several times the usual wait after the key comes up.
+        public static let mixedLanguageDictation = false
+        /// **On.** After a Whisper import, re-read the stretches the tool marks as probably the
+        /// second language, in that language.
+        public static let importRereadsSecondLanguage = true
     }
 
     /// The hard ceiling on contextual strings handed to the analyzer. See `Default.biasingLimit`.
@@ -251,6 +310,15 @@ public final class Settings {
         didSet { write(importUsesGeneralModel, .importUsesGeneralModel) }
     }
 
+    /// Hand imported files to the Whisper two-reader method when its tool is installed.
+    ///
+    /// When it runs it replaces both Apple routes — the general model and the dual pass — for that
+    /// file. Live dictation is untouched: it stays on `DictationTranscriber`, which answers in
+    /// milliseconds where this takes minutes. See `MeetingMethod.swift`.
+    public var importUsesMeetingMethod: Bool {
+        didSet { write(importUsesMeetingMethod, .importUsesMeetingMethod) }
+    }
+
     /// Transcribe each section of an imported file in **both** configured languages and keep whichever
     /// transcript reads more like the language that produced it.
     ///
@@ -314,6 +382,142 @@ public final class Settings {
         return refineSelectionChord
     }
 
+    /// After each insertion, watch the field briefly to learn whether the dictation was sent as
+    /// inserted or edited first. Only the verdict and a count of changed words are kept.
+    public var measureEditRate: Bool {
+        didSet { write(measureEditRate, .measureEditRate) }
+    }
+
+    /// Offer key 4, SAY, in the refine popup: hold the dictation key and say what to do with the
+    /// selected text.
+    public var spokenCommandsEnabled: Bool {
+        didSet { write(spokenCommandsEnabled, .spokenCommandsEnabled) }
+    }
+
+    /// The tones the user has chosen, one per bundle id. Seeds are not stored here: an app with no
+    /// entry falls back to `AppTone.seeds`, then neutral. An explicit choice — even one equal to the
+    /// seed — always wins, so a later change to the seed list never moves an app the user has set.
+    public var appToneChoices: [String: AppTone] {
+        didSet { write(appToneChoices.mapValues(\.rawValue), .appTones) }
+    }
+
+    /// The tone for the app a dictation lands in.
+    public func tone(for bundleID: String?) -> AppTone {
+        guard let bundleID else { return .neutral }
+        return appToneChoices[bundleID] ?? AppTone.seeds[bundleID] ?? .neutral
+    }
+
+    // MARK: Comparison work
+
+    /// Fit each dictation to the text before the caret: a leading space, and a lowercase first
+    /// letter mid-sentence. See `CaretFit`.
+    public var fitToCaret: Bool {
+        didSet { write(fitToCaret, .fitToCaret) }
+    }
+
+    /// Restore the clipboard when the target has read the paste rather than on a timer.
+    public var restoreClipboardOnRead: Bool {
+        didSet { write(restoreClipboardOnRead, .restoreClipboardOnRead) }
+    }
+
+    /// Two quick taps of the dictation key lock recording on; one more press stops it. Only
+    /// meaningful in hold-to-talk mode — press-to-toggle already stays on.
+    public var doubleTapLock: Bool {
+        didSet { write(doubleTapLock, .doubleTapLock) }
+    }
+
+    /// True when the monitor should watch for the double tap.
+    public var effectiveDoubleTapLock: Bool { doubleTapLock && pushToTalk }
+
+    /// Escape discards a recording in progress.
+    public var escapeCancels: Bool {
+        didSet { write(escapeCancels, .escapeCancels) }
+    }
+
+    public var pasteLastEnabled: Bool {
+        didSet { write(pasteLastEnabled, .pasteLastEnabled) }
+    }
+
+    public var pasteLastChord: GlobalChord {
+        didSet { write(pasteLastChord.rawValue, .pasteLastChord) }
+    }
+
+    /// Keep the last dictation's samples in memory so it can be re-read in the other language.
+    public var redoEnabled: Bool {
+        didSet { write(redoEnabled, .redoEnabled) }
+    }
+
+    public var redoChord: GlobalChord {
+        didSet { write(redoChord.rawValue, .redoChord) }
+    }
+
+    public var warnWhenMicSilent: Bool {
+        didSet { write(warnWhenMicSilent, .warnWhenMicSilent) }
+    }
+
+    public var quietOtherAudio: QuietAudioMode {
+        didSet { write(quietOtherAudio.rawValue, .quietOtherAudio) }
+    }
+
+    /// Input devices in the order Edict should prefer them, by Core Audio UID. Empty means "use
+    /// whatever the system default is", which is what Edict always did.
+    public var microphonePriority: [String] {
+        didSet { write(microphonePriority, .microphonePriority) }
+    }
+
+    public var skipBuiltInMicWhenLidClosed: Bool {
+        didSet { write(skipBuiltInMicWhenLidClosed, .skipBuiltInMicWhenLidClosed) }
+    }
+
+    /// Which language each app starts in. No entry means the dictation language.
+    public var appLanguageChoices: [String: AppLanguage] {
+        didSet { write(appLanguageChoices.mapValues(\.rawValue), .appLanguages) }
+    }
+
+    /// The language an app starts in. `.primary` for an app with no entry.
+    public func language(for bundleID: String?) -> AppLanguage {
+        guard let bundleID else { return .primary }
+        return appLanguageChoices[bundleID] ?? .primary
+    }
+
+    /// Apps where Return is pressed after every dictation. Opt-in per app; there are no seeds.
+    public var appAutoSend: Set<String> {
+        didSet { write(appAutoSend.sorted(), .appAutoSend) }
+    }
+
+    /// Ending a dictation with one of `sendPhrases` presses Return instead of typing the phrase.
+    public var sendPhraseEnabled: Bool {
+        didSet { write(sendPhraseEnabled, .sendPhraseEnabled) }
+    }
+
+    public var sendPhrases: [String] {
+        didSet { write(sendPhrases, .sendPhrases) }
+    }
+
+    public var suggestRulesFromEdits: Bool {
+        didSet { write(suggestRulesFromEdits, .suggestRulesFromEdits) }
+    }
+
+    public var screenBiasing: Bool {
+        didSet { write(screenBiasing, .screenBiasing) }
+    }
+
+    public var mixedLanguageDictation: Bool {
+        didSet { write(mixedLanguageDictation, .mixedLanguageDictation) }
+    }
+
+    public var importRereadsSecondLanguage: Bool {
+        didSet { write(importRereadsSecondLanguage, .importRereadsSecondLanguage) }
+    }
+
+    /// A folder Edict watches for new recordings to transcribe, or `nil`. A path, not a bookmark:
+    /// the app is not sandboxed.
+    public var watchFolderPath: String? {
+        didSet {
+            if let watchFolderPath { write(watchFolderPath, .watchFolderPath) } else { remove(.watchFolderPath) }
+        }
+    }
+
     public var historyLimit: Int {
         didSet {
             let clamped = Self.historyLimitRange.clamped(to: historyLimit)
@@ -359,13 +563,43 @@ public final class Settings {
         termCaseNormalisation = bool(.termCaseNormalisation, Default.termCaseNormalisation)
         prewarmMicrophone = bool(.prewarmMicrophone, Default.prewarmMicrophone)
         importUsesGeneralModel = bool(.importUsesGeneralModel, Default.importUsesGeneralModel)
+        importUsesMeetingMethod = bool(.importUsesMeetingMethod, Default.importUsesMeetingMethod)
         importDualPass = bool(.importDualPass, Default.importDualPass)
         refineBeforeInsert = bool(.refineBeforeInsert, Default.refineBeforeInsert)
         refineSelectionEnabled = bool(.refineSelectionEnabled, Default.refineSelectionEnabled)
         refineSelectionChord = RefineChord(
             rawValue: string(.refineSelectionChord, Default.refineSelectionChord.rawValue)
         ) ?? Default.refineSelectionChord
+        measureEditRate = bool(.measureEditRate, Default.measureEditRate)
+        spokenCommandsEnabled = bool(.spokenCommandsEnabled, Default.spokenCommandsEnabled)
+        appToneChoices = (defaults.object(forKey: Key.appTones.storageKey) as? [String: String] ?? [:])
+            .compactMapValues(AppTone.init(rawValue:))
         historyLimit = Self.historyLimitRange.clamped(to: int(.historyLimit, Default.historyLimit))
+
+        fitToCaret = bool(.fitToCaret, Default.fitToCaret)
+        restoreClipboardOnRead = bool(.restoreClipboardOnRead, Default.restoreClipboardOnRead)
+        doubleTapLock = bool(.doubleTapLock, Default.doubleTapLock)
+        escapeCancels = bool(.escapeCancels, Default.escapeCancels)
+        pasteLastEnabled = bool(.pasteLastEnabled, Default.pasteLastEnabled)
+        pasteLastChord = GlobalChord(rawValue: string(.pasteLastChord, Default.pasteLastChord.rawValue))
+            ?? Default.pasteLastChord
+        redoEnabled = bool(.redoEnabled, Default.redoEnabled)
+        redoChord = GlobalChord(rawValue: string(.redoChord, Default.redoChord.rawValue)) ?? Default.redoChord
+        warnWhenMicSilent = bool(.warnWhenMicSilent, Default.warnWhenMicSilent)
+        quietOtherAudio = QuietAudioMode(rawValue: string(.quietOtherAudio, Default.quietOtherAudio.rawValue))
+            ?? Default.quietOtherAudio
+        microphonePriority = defaults.object(forKey: Key.microphonePriority.storageKey) as? [String] ?? []
+        skipBuiltInMicWhenLidClosed = bool(.skipBuiltInMicWhenLidClosed, Default.skipBuiltInMicWhenLidClosed)
+        appLanguageChoices = (defaults.object(forKey: Key.appLanguages.storageKey) as? [String: String] ?? [:])
+            .compactMapValues(AppLanguage.init(rawValue:))
+        appAutoSend = Set(defaults.object(forKey: Key.appAutoSend.storageKey) as? [String] ?? [])
+        sendPhraseEnabled = bool(.sendPhraseEnabled, Default.sendPhraseEnabled)
+        sendPhrases = defaults.object(forKey: Key.sendPhrases.storageKey) as? [String] ?? Default.sendPhrases
+        suggestRulesFromEdits = bool(.suggestRulesFromEdits, Default.suggestRulesFromEdits)
+        screenBiasing = bool(.screenBiasing, Default.screenBiasing)
+        mixedLanguageDictation = bool(.mixedLanguageDictation, Default.mixedLanguageDictation)
+        importRereadsSecondLanguage = bool(.importRereadsSecondLanguage, Default.importRereadsSecondLanguage)
+        watchFolderPath = defaults.string(forKey: Key.watchFolderPath.storageKey)
     }
 
     public func resetToDefaults() {
@@ -384,11 +618,36 @@ public final class Settings {
         termCaseNormalisation = Default.termCaseNormalisation
         prewarmMicrophone = Default.prewarmMicrophone
         importUsesGeneralModel = Default.importUsesGeneralModel
+        importUsesMeetingMethod = Default.importUsesMeetingMethod
         importDualPass = Default.importDualPass
         refineBeforeInsert = Default.refineBeforeInsert
         refineSelectionEnabled = Default.refineSelectionEnabled
         refineSelectionChord = Default.refineSelectionChord
+        measureEditRate = Default.measureEditRate
+        spokenCommandsEnabled = Default.spokenCommandsEnabled
+        appToneChoices = [:]
         historyLimit = Default.historyLimit
+        fitToCaret = Default.fitToCaret
+        restoreClipboardOnRead = Default.restoreClipboardOnRead
+        doubleTapLock = Default.doubleTapLock
+        escapeCancels = Default.escapeCancels
+        pasteLastEnabled = Default.pasteLastEnabled
+        pasteLastChord = Default.pasteLastChord
+        redoEnabled = Default.redoEnabled
+        redoChord = Default.redoChord
+        warnWhenMicSilent = Default.warnWhenMicSilent
+        quietOtherAudio = Default.quietOtherAudio
+        microphonePriority = []
+        skipBuiltInMicWhenLidClosed = Default.skipBuiltInMicWhenLidClosed
+        appLanguageChoices = [:]
+        appAutoSend = []
+        sendPhraseEnabled = Default.sendPhraseEnabled
+        sendPhrases = Default.sendPhrases
+        suggestRulesFromEdits = Default.suggestRulesFromEdits
+        screenBiasing = Default.screenBiasing
+        mixedLanguageDictation = Default.mixedLanguageDictation
+        importRereadsSecondLanguage = Default.importRereadsSecondLanguage
+        watchFolderPath = nil
         Log.data.info("Settings reset to defaults")
     }
 
@@ -462,14 +721,26 @@ public final class Settings {
         case secondaryLocaleEnabled, secondaryLocaleIdentifier, secondaryLocaleModifier
         case biasingEnabled, biasingLimit, correctionsEnabled, termCaseNormalisation
         case prewarmMicrophone, importUsesGeneralModel, importDualPass, historyLimit
+        case importUsesMeetingMethod
         case refineBeforeInsert
         case refineSelectionEnabled, refineSelectionChord
+        case measureEditRate, appTones, spokenCommandsEnabled
+        case fitToCaret, restoreClipboardOnRead, doubleTapLock, escapeCancels
+        case pasteLastEnabled, pasteLastChord, redoEnabled, redoChord
+        case warnWhenMicSilent, quietOtherAudio, microphonePriority, skipBuiltInMicWhenLidClosed
+        case appLanguages, appAutoSend, sendPhraseEnabled, sendPhrases
+        case suggestRulesFromEdits, screenBiasing, mixedLanguageDictation
+        case importRereadsSecondLanguage, watchFolderPath
 
         var storageKey: String { "edict.\(rawValue)" }
     }
 
     private func write(_ value: Any, _ key: Key) {
         defaults.set(value, forKey: key.storageKey)
+    }
+
+    private func remove(_ key: Key) {
+        defaults.removeObject(forKey: key.storageKey)
     }
 }
 

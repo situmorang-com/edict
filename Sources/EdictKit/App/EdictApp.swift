@@ -88,6 +88,26 @@ public final class EdictAppDelegate: NSObject, NSApplicationDelegate {
 
     private var hud: HUDWindowController?
 
+    /// One Edict at a time.
+    ///
+    /// Each process reads `history.json` once and later writes its whole in-memory array over the
+    /// file, and each one installs its own hotkey tap. A second copy — the build folder's bundle
+    /// opened from Spotlight, or `open -n` — would therefore insert every dictation twice and make
+    /// `history.json` whichever process saved last. So a second process brings the first forward
+    /// and exits before it has read or written anything. Files it was opened with are not passed
+    /// on; they arrive after this point, and the running copy is in front for them to be dropped
+    /// again.
+    public func applicationWillFinishLaunching(_ notification: Notification) {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }  // `swift test`, `swift run`
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != me && !$0.isTerminated }
+        guard let running = others.first else { return }
+        Log.engine.notice("another Edict is running (pid \(running.processIdentifier, privacy: .public)); handing over and exiting")
+        running.activate()
+        exit(0)
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // Explicit, so a `swift run` of the executable (no Info.plist, RECON §25) still shows a
         // Dock icon and a menu bar instead of silently coming up as an accessory.
@@ -116,7 +136,7 @@ public final class EdictAppDelegate: NSObject, NSApplicationDelegate {
             Log.data.notice("opened \(urls.count, privacy: .public) file(s), none of them audio or video")
             return
         }
-        AppModel.shared.enqueueImports(usable)
+        AppModel.shared.enqueueImportsOnceLoaded(usable)
         // The queue is in the main window, and a file opened from the Finder arrives with no window
         // necessarily on screen.
         NSApp.activate(ignoringOtherApps: true)

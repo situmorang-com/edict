@@ -77,6 +77,10 @@ public final class ImportQueue {
         /// because the number is a measurement rather than an estimate — see
         /// `DualPassImporter.progressNote`.
         case transcribingSections(done: Int, total: Int)
+        /// The Whisper two-reader method, which runs outside this process and reports which step it
+        /// is on. The step is a label only; the bar is an elapsed-time estimate with its own speed
+        /// (`meetingRealtimeFactor`), because the tool writes its results at the end of each model.
+        case meeting(step: String)
     }
 
     /// One row of the queue.
@@ -185,6 +189,10 @@ public final class ImportQueue {
         /// Per-section verdicts, empty unless a dual pass ran.
         public var sections: [DualPassSection]
 
+        /// The engine that produced the text, when it was not one of Apple's two modules — which
+        /// today means the Whisper method. `nil` leaves the answer to the module the import resolved.
+        public var engineIdentifier: String? = nil
+
         /// True when this file went through two passes per section.
         public var wasDualPass: Bool { !sections.isEmpty }
 
@@ -206,6 +214,24 @@ public final class ImportQueue {
             self.info = info
             self.outcome = outcome
             self.wallSeconds = wallSeconds
+        }
+    }
+
+    /// One finished run of the Whisper method, as the injected closure hands it back.
+    public struct MeetingJob: Sendable {
+        public var transcript: MeetingTranscript
+        public init(transcript: MeetingTranscript) {
+            self.transcript = transcript
+        }
+    }
+
+    /// How a running Whisper job says where it is.
+    public struct MeetingReporting: Sendable {
+        /// A short label for the step now running. The first call is also what tells the queue the
+        /// job is real — the tool was found and has been started — so it must come before any wait.
+        public var onStep: @Sendable (String) -> Void
+        public init(onStep: @Sendable @escaping (String) -> Void = { _ in }) {
+            self.onStep = onStep
         }
     }
 
@@ -272,6 +298,20 @@ public final class ImportQueue {
         /// The second language a dual pass would also try, or `nil` when dual pass is off.
         /// Rendered by the surface next to the item's own locale; see `ImportQueue.dualPassRule`.
         public var dualPassPartnerLocaleIdentifier: @MainActor @Sendable () -> String?
+
+        /// The Whisper two-reader method for one file, or `nil` when the app does not offer it.
+        ///
+        /// Offered every file before either Apple route. Returning `nil` *from the closure* means
+        /// "not this file" — the switch is off, or the tool is not installed — and the file goes on
+        /// to Apple's model as though this did not exist. **Throwing is different, and deliberately
+        /// so:** once the tool has started, a failure fails the row. A user who asked for Whisper
+        /// and silently got a transcript from another model has been told something false, and on a
+        /// far-field meeting that other transcript is the 16-words-a-minute one of amendment 37.
+        /// The second argument is the item's locale.
+        ///
+        /// A stored property rather than an initialiser argument so that neither initialiser changes
+        /// shape: every existing caller and test keeps compiling and gets `nil`.
+        public var meeting: (@Sendable (URL, String, MeetingReporting) async throws -> MeetingJob?)? = nil
 
         public init(
             analyzerFormat: @Sendable @escaping (String) async -> AVAudioFormat?,
@@ -403,6 +443,13 @@ public final class ImportQueue {
     /// to reach into — it owns one privately — so cancelling the *task* is the only lever, and
     /// `DualPassImporter.run` checks for cancellation between sections.
     private var runningDualTask: Task<DualPassJob?, Error>?
+    /// The Whisper job in flight, so `cancel` can stop it. Cancelling the task is what terminates the
+    /// tool's process (`MeetingTool.run`).
+    private var runningMeetingTask: Task<MeetingJob?, Error>?
+    /// True from the moment the running item's Whisper job reports its first step. Two things read
+    /// it: the ticker, to pick the right speed, and `cancel`, which must not abort the speech engine
+    /// for an item that never touched it.
+    private var runningIsMeeting = false
 
     /// Ticks the running item's estimated progress. Cancelled when the item finishes.
     private var ticker: Task<Void, Never>?
@@ -418,6 +465,13 @@ public final class ImportQueue {
     /// updated by an exponential moving average so a slower machine, a thermally-throttled one, or
     /// a much longer file converges within one or two items.
     private var realtimeFactor: Double = 15
+    /// The same, for the Whisper method, which is some twenty times slower and would otherwise drag
+    /// the Apple estimate down with it. Seeded from the tool's own measurement — 2 h 19 min of audio
+    /// in about 42 minutes, 3.3x — and learned the same way.
+    private var meetingRealtimeFactor: Double = 3.3
+    /// What a Whisper run costs before any audio is read: loading two 3 GB models. A 150 s clip took
+    /// 37 s end to end on this machine, about 20 s of which was not transcription.
+    private static let meetingFixedSeconds: Double = 20
     /// Weight given to the newest measurement. Low enough that one anomalous short file (where
     /// fixed analyzer setup dominates) does not swing the estimate.
     private static let factorSmoothing = 0.3
@@ -653,12 +707,16 @@ public final class ImportQueue {
             let importer = runningImporter
             let abort = environment.cancelActive
             runningDualTask?.cancel()
+            runningMeetingTask?.cancel()
+            // A Whisper job never held the speech engine, so there is nothing of this item's to
+            // abort there — and a live dictation may be using it right now.
+            let usesEngine = !runningIsMeeting
             Task { [weak self] in
                 await importer?.cancel()
                 // Re-check ownership before touching the shared engine. The item's `transcribe`
                 // call may have returned in the moments since, and a live dictation may already
                 // have taken the engine's single session — aborting *that* would be a real bug.
-                guard self?.runningItemID == id else { return }
+                guard usesEngine, self?.runningItemID == id else { return }
                 await abort?()
             }
         } else {
@@ -732,6 +790,8 @@ public final class ImportQueue {
         runningItemID = nil
         runningImporter = nil
         runningDualTask = nil
+        runningMeetingTask = nil
+        runningIsMeeting = false
         runningPhase = nil
         runningStartedAt = nil
         runningText = ""
@@ -764,11 +824,20 @@ public final class ImportQueue {
             ticker = nil
             runningImporter = nil
             runningDualTask = nil
+            runningMeetingTask = nil
+            runningIsMeeting = false
             runningItemID = nil
             runningPhase = nil
             runningStartedAt = nil
             runningDuration = 0
             runningText = ""
+        }
+
+        // The Whisper method is offered the file first: it replaces both Apple routes when it runs,
+        // and declines — returns false — when it is switched off or its tool is not installed.
+        if let meeting = environment.meeting,
+           await runMeeting(id, url: url, filename: filename, locale: locale, began: began, job: meeting) {
+            return
         }
 
         // Dual pass owns its own decode, so it has to be offered the file before the streaming
@@ -899,6 +968,164 @@ public final class ImportQueue {
             finish(id, state: .failed(reason: reason), stats: await importer.statistics)
             Log.data.error("import failed: \(filename, privacy: .private(mask: .hash)): \(reason, privacy: .public)")
         }
+    }
+
+    // MARK: - The Whisper route
+
+    /// Offer one file to the Whisper two-reader method.
+    ///
+    /// - Returns: true when the item reached a terminal state here, false when the file must go on
+    ///   to Apple's model. False is only ever "the method was not available": see
+    ///   `Environment.meeting` for why a failure after the tool has started is terminal instead.
+    private func runMeeting(
+        _ id: Item.ID,
+        url: URL,
+        filename: String,
+        locale: String,
+        began: ContinuousClock.Instant,
+        job: @Sendable @escaping (URL, String, MeetingReporting) async throws -> MeetingJob?
+    ) async -> Bool {
+        let reporting = MeetingReporting(onStep: { [weak self] step in
+            Task { @MainActor [weak self] in
+                guard let self, self.runningItemID == id else { return }
+                self.runningPhase = .meeting(step: step)
+                if !self.runningIsMeeting {
+                    // The first step is the proof the tool is running, and only then does the bar
+                    // start: a file that is about to fall through to Apple's model must not have
+                    // been ticking at a twentieth of that model's speed.
+                    self.runningIsMeeting = true
+                    self.startTicker(for: id)
+                }
+            }
+        })
+
+        // The bar is elapsed time against the file's length, so the length has to be known before
+        // the job starts rather than when it ends. Inspecting is a header read. A file that cannot
+        // be inspected is left for the Apple route, whose reader owns the sentence for that.
+        if runningDuration <= 0 {
+            guard let inspected = try? await AudioFileImporter.inspect(url: url) else { return false }
+            update(id) { $0.info = inspected }
+            runningDuration = inspected.duration
+        }
+
+        let task = Task { try await job(url, locale, reporting) }
+        runningMeetingTask = task
+        defer { runningMeetingTask = nil }
+
+        let finished: MeetingJob?
+        do {
+            finished = try await task.value
+        } catch is CancellationError {
+            finish(id, state: .cancelled, stats: nil)
+            return true
+        } catch {
+            if cancelledIDs.contains(id) {
+                // The tool was terminated by the cancel and reported that as a failure.
+                finish(id, state: .cancelled, stats: nil)
+                return true
+            }
+            let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            finish(id, state: .failed(reason: reason), stats: nil)
+            // `.private`: the tool's own message can name a path under the user's home.
+            Log.data.error("""
+                whisper method failed: \(filename, privacy: .private(mask: .hash)): \
+                \(reason, privacy: .private)
+                """)
+            return true
+        }
+
+        guard let finished else {
+            // Not offered for this file. Hand back a clean slate for the Apple route.
+            runningIsMeeting = false
+            return false
+        }
+        if cancelledIDs.contains(id) {
+            finish(id, state: .cancelled, stats: nil)
+            Log.data.info("import cancelled: \(filename, privacy: .private(mask: .hash))")
+            return true
+        }
+
+        let transcript = finished.transcript
+        // Set above, before the job ran. The fallback is for a row removed and re-added underneath
+        // a forty-minute job, and uses the times the transcript itself carries.
+        let info = items.first(where: { $0.id == id })?.info ?? AudioFileInfo(
+            url: url,
+            filename: filename,
+            duration: transcript.lines.last?.end ?? 0,
+            sampleRate: 0,
+            channelCount: 0,
+            codec: "",
+            hasVideo: false
+        )
+
+        let elapsed = ContinuousClock.now - began
+        let wallSeconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1e18
+        let segments = transcript.segments
+        let warning = transcript.caution
+        let result = Result(
+            itemID: id,
+            url: url,
+            info: info,
+            localeIdentifier: locale,
+            outcome: TranscriptionOutcome(
+                text: transcript.text,
+                // Whisper gives no per-word confidence, and its per-segment score is not passed off
+                // as one — see `MeetingTranscript.segments`.
+                confidence: nil,
+                latency: wallSeconds,
+                audioDuration: info.duration,
+                words: segments.map {
+                    WordConfidence(text: $0.text, confidence: nil, startSeconds: $0.start, endSeconds: $0.end)
+                },
+                lowConfidenceWords: []
+            ),
+            segments: segments,
+            // Nothing was read through `AudioFileImporter`, so there are no read counters to report
+            // and zeros are the true ones.
+            stats: ImportStats(),
+            incompleteReason: warning,
+            wallSeconds: wallSeconds,
+            // Judged on the words themselves: the speaker labels in `text` are not speech.
+            quality: Self.assess(
+                text: transcript.plainText,
+                audioDuration: info.duration,
+                speechDuration: transcript.coverage?.speechSeconds,
+                segments: segments
+            ),
+            localeIdentifiers: [],
+            sections: [],
+            engineIdentifier: transcript.engineIdentifier
+        )
+
+        // Learned from recordings long enough for the fixed start-up cost not to dominate.
+        if info.duration > 120, wallSeconds > Self.meetingFixedSeconds {
+            let measured = info.duration / (wallSeconds - Self.meetingFixedSeconds)
+            meetingRealtimeFactor = meetingRealtimeFactor * (1 - Self.factorSmoothing)
+                + measured * Self.factorSmoothing
+        }
+
+        let transcriptID = onFinish?(result)
+        update(id) {
+            $0.transcriptID = transcriptID
+            $0.warning = warning
+            $0.state = .done
+        }
+        Log.data.info(
+            """
+            whisper import done: \(filename, privacy: .private(mask: .hash)) [\(locale, privacy: .public)] \
+            \(String(format: "%.1f", info.duration), privacy: .public)s audio in \
+            \(String(format: "%.1f", wallSeconds), privacy: .public)s \
+            (\(String(format: "%.1f", result.realtimeFactor), privacy: .public)x) \
+            engine=\(transcript.engineIdentifier, privacy: .public) \
+            lines=\(transcript.lines.count, privacy: .public) \
+            speakers=\(transcript.speakers.count, privacy: .public) \
+            disputed=\(transcript.twoReaders?.disagree ?? 0, privacy: .public) \
+            invented=\(transcript.invented, privacy: .public) \
+            skipped=\(transcript.coverage?.skipped.count ?? 0, privacy: .public)
+            """
+        )
+        return true
     }
 
     // MARK: - The dual-pass route
@@ -1350,7 +1577,14 @@ public final class ImportQueue {
         guard id == runningItemID, let startedAt = runningStartedAt else { return }
         let elapsed = ContinuousClock.now - startedAt
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-        let expected = runningDuration > 0 ? runningDuration / max(1, realtimeFactor) : 0
+        let expected: Double
+        if runningIsMeeting {
+            expected = runningDuration > 0
+                ? Self.meetingFixedSeconds + runningDuration / max(0.5, meetingRealtimeFactor)
+                : 0
+        } else {
+            expected = runningDuration > 0 ? runningDuration / max(1, realtimeFactor) : 0
+        }
         let estimate = expected > 0 ? min(0.99, seconds / expected) : 0
         update(id) { item in
             guard case .running(let current) = item.state else { return }
