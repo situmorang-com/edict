@@ -1,0 +1,1193 @@
+import SwiftUI
+
+// MARK: - Metrics
+
+/// The board's own geometry and its three reading sizes.
+///
+/// The reading sizes are the one place the board leaves `D.type`: the token set stops at 13pt body,
+/// and the running summary is written to be *read aloud* from a laptop at arm's length. They are stated
+/// here, once, as token candidates (see the report that came with this file) rather than as literals
+/// scattered through the views.
+enum MeetingBoardMetrics {
+
+    /// The window's floor. The main window's own minimum, so the board can never be smaller than the
+    /// window it was opened from.
+    static var windowMin: CGSize { D.size.windowMin }                       // 900 × 600
+    /// The size the board opens at.
+    static let windowIdeal = CGSize(width: 1_200, height: 760)
+
+    /// A column below this stops being a column. Three of them plus the gutters fit 900.
+    static let columnMin: CGFloat = 260
+
+    /// The time column on a transcript line. The same 42pt `TranscriptRow` measured for `HH:mm` at
+    /// `D.type.counterSmall`: `mm:ss` is the same five glyphs.
+    static let timeColumn: CGFloat = 42
+    /// "Them" at `D.type.bodyEmphasis` plus its colon, with a hair to spare.
+    static let speakerColumn: CGFloat = 40
+
+    /// How close to the bottom counts as "at the bottom" for auto-scroll. One body line: a user who
+    /// is within a line of the end has not scrolled away to read something.
+    static let pinSlack: CGFloat = 20
+
+    /// The tell-tale square in a lit channel. `StatusReadout`'s own 5pt square.
+    static let tellTale: CGFloat = 5
+    /// A lit channel's height: `StatusReadout`'s 18pt, so the two read as one family.
+    static var channelHeight: CGFloat { D.size.troughHeight * 3 }
+
+    /// The "So far" column's summary. 16pt with 5pt of extra leading: read at a glance during the
+    /// call, so a step above body but nowhere near the teleprompter.
+    static let summaryType = D.TypeStyle(font: .system(size: 16, weight: .regular), lineSpacing: 5)
+
+    // ---- Read-out mode -------------------------------------------------------------------
+
+    /// The teleprompter's text. 30pt regular with 40% extra leading: read aloud to a room from a
+    /// laptop, so legibility at a metre beats density.
+    static let readOutType = D.TypeStyle(font: .system(size: 30, weight: .regular), lineSpacing: 12)
+    /// The decided / to-do lists under it: a step down, so the summary stays the thing being read.
+    static let readOutListType = D.TypeStyle(font: .system(size: 24, weight: .regular), lineSpacing: 8)
+    /// A list heading in the teleprompter. Silkscreen in shape, larger than any panel label because
+    /// it sits on a lit display, not on the chassis.
+    static let readOutHeading = D.TypeStyle(
+        font: .system(size: 15, weight: .bold).width(.condensed),
+        tracking: 2,
+        textCase: .uppercase
+    )
+    /// The teleprompter's measure, for ~60 characters a line — what a reader takes in one sweep.
+    /// Rendered and counted: at 880pt the fixture summary's first line ran to 70 characters
+    /// (≈12.6pt a character at 30pt), so the measure is 760.
+    static let readOutMeasure: CGFloat = 760
+}
+
+// MARK: - The board
+
+/// The meeting board: what the user watches during a call.
+///
+/// Three columns on one deck — the live transcript, the pointers jotted down every couple of
+/// minutes, and the running summary — under a header carrying the lamp, the clock, the two tracks
+/// and the transport. READ OUT turns the whole window into a teleprompter of the summary, because
+/// the point of the summary is to be read aloud to the attendees as a recap.
+///
+/// The board only reads `MeetingLiveState` and calls back through `MeetingBoardActions`; it owns
+/// nothing but its own presentation (which mode it is in, the title being edited, whether the
+/// transcript is pinned to the bottom).
+public struct MeetingBoardView: View {
+
+    private let state: MeetingLiveState
+    private let actions: MeetingBoardActions
+    /// Render-harness escape hatch: `ImageRenderer` does not rasterise a `ScrollView`'s contents, so
+    /// with this set every column is drawn unscrolled and clipped instead — the transcript to its
+    /// bottom, which is what auto-scroll shows in the app.
+    private let unbounded: Bool
+    /// Render-harness clock. `nil` in the app, where a timeline drives the clock.
+    private let fixedNow: Date?
+
+    @State private var readingOut: Bool
+    @State private var titleDraft: String
+    @FocusState private var titleFocused: Bool
+
+    public init(state: MeetingLiveState, actions: MeetingBoardActions) {
+        self.init(state: state, actions: actions, unbounded: false)
+    }
+
+    init(
+        state: MeetingLiveState,
+        actions: MeetingBoardActions,
+        unbounded: Bool,
+        readingOut: Bool = false,
+        now: Date? = nil
+    ) {
+        self.state = state
+        self.actions = actions
+        self.unbounded = unbounded
+        self.fixedNow = now
+        self._readingOut = State(initialValue: readingOut)
+        self._titleDraft = State(initialValue: state.record.title)
+    }
+
+    public var body: some View {
+        Group {
+            if readingOut {
+                MeetingReadOut(
+                    state: state,
+                    unbounded: unbounded,
+                    fixedNow: fixedNow,
+                    leave: { readingOut = false }
+                )
+            } else {
+                board
+            }
+        }
+        .frame(
+            minWidth: MeetingBoardMetrics.windowMin.width,
+            idealWidth: MeetingBoardMetrics.windowIdeal.width,
+            maxWidth: .infinity,
+            minHeight: MeetingBoardMetrics.windowMin.height,
+            idealHeight: MeetingBoardMetrics.windowIdeal.height,
+            maxHeight: .infinity
+        )
+        .background(D.surface.deckPaint)
+        .animation(D.motion.pane, value: readingOut)
+        .onChange(of: state.record.title) { _, new in
+            if !titleFocused { titleDraft = new }
+        }
+    }
+
+    // MARK: Board
+
+    private var board: some View {
+        VStack(spacing: 0) {
+            header
+            SeamDivider(.horizontal, depth: .channel, inset: D.radius.chassis)
+            if !alerts.isEmpty {
+                MeetingAlertStrip(alerts: alerts)
+                SeamDivider(.horizontal, depth: .channel, inset: D.radius.chassis)
+            }
+            HStack(alignment: .top, spacing: D.space.md) {
+                TranscriptColumn(state: state, unbounded: unbounded)
+                PointersColumn(state: state, unbounded: unbounded)
+                SoFarColumn(state: state, unbounded: unbounded, fixedNow: fixedNow)
+            }
+            .padding(D.space.md)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// The faults worth a line of their own: a track that is not delivering, a meeting that failed.
+    private var alerts: [MeetingAlertStrip.Alert] {
+        var out: [MeetingAlertStrip.Alert] = []
+        if case .failed(let sentence) = state.phase {
+            out.append(.init(headline: "Recording stopped", detail: sentence))
+        }
+        // Not recording the user is said in words, every time: it is the one state where a quiet
+        // board could be mistaken for a broken one, and the one the user most needs to trust.
+        if state.phase.isLive, let sentence = state.micStatus.sentence {
+            out.append(.init(headline: "Not recording you", detail: sentence))
+        }
+        for speaker in MeetingSpeaker.allCases {
+            if let problem = state.trackProblem[speaker] {
+                out.append(.init(headline: "\(speaker.trackName) track", detail: problem))
+            }
+        }
+        return out
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        PanelSurface(material: .brushed, radius: D.radius.square, inset: D.space.md) {
+            VStack(alignment: .leading, spacing: D.space.sm) {
+                HStack(alignment: .center, spacing: D.space.md) {
+                    PanelSurface(material: .plastic, inset: D.space.sm) {
+                        HStack(spacing: D.space.xs) {
+                            RecordLamp(lampMode)
+                            MeetingLitChannel(phaseWord, lamp: phaseLamp, template: "Finishing")
+                        }
+                    }
+                    .fixedSize()
+
+                    titleField
+
+                    VStack(alignment: .trailing, spacing: D.space.labelGap) {
+                        MeetingTicking(fixedNow: fixedNow, running: state.phase != .finished) { now in
+                            SegmentCounter(.duration(state.elapsed(at: now)), scale: .large)
+                        }
+                        SilkscreenLabel(clockLabel)
+                            .silkscreenDecorative()
+                    }
+                    .fixedSize()
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(clockLabel)
+                }
+
+                HStack(alignment: .center, spacing: D.space.md) {
+                    // Gone once the meeting is saved: two channels reading OFF say nothing the
+                    // lamp and the SAVED channel have not already said.
+                    HStack(spacing: D.space.sm) {
+                        ForEach(state.phase == .finished ? [] : MeetingSpeaker.allCases, id: \.self) { speaker in
+                            MeetingTrackChannel(
+                                speaker: speaker,
+                                live: state.trackLive[speaker] ?? false,
+                                problem: state.trackProblem[speaker] != nil,
+                                recording: state.phase.isLive
+                            )
+                        }
+                    }
+                    .fixedSize()
+
+                    Spacer(minLength: D.space.sm)
+
+                    transport
+                }
+            }
+        }
+    }
+
+    /// A running meeting has an elapsed time; a saved one has a length.
+    private var clockLabel: String { state.phase == .finished ? "Length" : "Elapsed" }
+
+    private var titleField: some View {
+        VStack(alignment: .leading, spacing: D.space.labelGap) {
+            RecessedWell(fill: .list, inset: D.space.xs) {
+                if unbounded {
+                    // `TextField` is AppKit underneath and `ImageRenderer` draws it as a yellow
+                    // "prohibited" placeholder, so the harness prints the same words as text.
+                    Text(titleDraft)
+                        .typeStyle(D.type.bodyEmphasis)
+                        .foregroundStyle(D.color.textPrimary)
+                        .lineLimit(1)
+                        .padding(.horizontal, D.space.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField("Meeting title", text: $titleDraft)
+                        .textFieldStyle(.plain)
+                        .typeStyle(D.type.bodyEmphasis)
+                        .foregroundStyle(D.color.textPrimary)
+                        .focused($titleFocused)
+                        .onSubmit(commitTitle)
+                        .onChange(of: titleFocused) { _, focused in
+                            if !focused { commitTitle() }
+                        }
+                        .padding(.horizontal, D.space.xs)
+                        .accessibilityLabel("Meeting title")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .focusRing(titleFocused)
+
+            HStack(spacing: D.space.sm) {
+                SilkscreenLabel(state.record.app.displayName, weight: .tiny)
+                SilkscreenLabel(MeetingDigest.startLine(state.record.startedAt), weight: .tiny)
+            }
+        }
+    }
+
+    private func commitTitle() {
+        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            titleDraft = state.record.title
+            return
+        }
+        guard trimmed != state.record.title else { return }
+        actions.rename(trimmed)
+    }
+
+    // MARK: Transport
+
+    /// The keys, by phase. STOP sits last, past a seam, and is the widest key with a glyph on it:
+    /// a role never changes a cap's colour in this design, so prominence is position and size.
+    @ViewBuilder
+    private var transport: some View {
+        HStack(spacing: D.space.sm) {
+            switch state.phase {
+            case .starting, .recording, .paused, .finishing:
+                TapeButton(
+                    state.phase == .paused ? "Resume" : "Pause",
+                    isLatched: state.phase == .paused,
+                    minWidth: D.size.buttonHeight * 2.8,
+                    action: actions.pauseOrResume
+                )
+                .disabled(!state.phase.isLive)
+                .accessibilityLabel(state.phase == .paused ? "Resume recording" : "Pause recording")
+
+                if case .unsure = state.micStatus {
+                    TapeButton("Record me", action: actions.recordMeAnyway)
+                        .disabled(!state.phase.isLive)
+                        .help("Records your microphone for this meeting although Edict can't see whether you're muted in the call.")
+                }
+                TapeButton(
+                    state.micStatus == .mutedInEdict ? "Unmute me" : "Mute me",
+                    isLatched: state.micStatus == .mutedInEdict,
+                    action: actions.toggleMuteMe
+                )
+                .disabled(!state.phase.isLive)
+                .accessibilityLabel(state.micStatus == .mutedInEdict ? "Record my microphone again" : "Stop recording my microphone")
+                .help("Stops Edict recording your microphone, whatever the call app says.")
+
+                TapeButton("Notes now", action: actions.notesNow)
+                    .disabled(!canWriteNotesNow)
+                    .help("Writes pointers now from whatever is new, without waiting.")
+
+                readOutKey
+
+                SeamDivider(.vertical)
+                    .frame(height: D.size.buttonHeight)
+
+                TapeButton(role: .stop, minWidth: D.size.buttonHeight * 3.4, action: actions.stop) {
+                    HStack(spacing: D.space.xs) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("Stop")
+                    }
+                }
+                .disabled(state.phase == .finishing)
+                .accessibilityLabel("Stop recording")
+                .help("Stops recording, writes the last pointers and the final summary, and saves.")
+
+            case .finished, .failed:
+                ReportingButton("Copy Markdown", template: "Copy Markdown") {
+                    actions.copyMarkdown()
+                    return .done("Copied")
+                }
+                .help("Copies the title, summary, pointers and transcript as Markdown.")
+
+                TapeButton("Show in Finder", action: actions.revealFolder)
+                    .help("Shows the meeting's folder: its audio tracks and meeting.json.")
+
+                readOutKey
+            }
+        }
+        .fixedSize()
+    }
+
+    private var readOutKey: some View {
+        TapeButton("Read out", isLatched: readingOut) { readingOut.toggle() }
+            .accessibilityLabel("Read out the summary")
+            .help("Shows the summary large, to read to the attendees. Esc leaves.")
+    }
+
+    private var canWriteNotesNow: Bool {
+        guard state.phase == .recording || state.phase == .paused else { return false }
+        switch state.notesStatus {
+        case .writing, .unavailable: return false
+        default: return true
+        }
+    }
+
+    // MARK: Phase words
+
+    private var lampMode: RecordLamp.Mode {
+        switch state.phase {
+        case .starting: .armed
+        case .recording: .recording
+        case .paused, .finishing, .finished: .off
+        case .failed: .fault
+        }
+    }
+
+    private var phaseWord: String { state.phase.word }
+
+    private var phaseLamp: MeetingLitChannel.Lamp {
+        switch state.phase {
+        case .recording: .lit
+        case .starting, .paused, .finishing: .dim
+        case .finished: .hollow
+        case .failed: .fault
+        }
+    }
+}
+
+// MARK: - Phase vocabulary
+
+extension MeetingLiveState.Phase {
+    /// One word for the lit channel. A failure's sentence goes to the alert strip, not here: a
+    /// channel that truncates a sentence about what went wrong is a second failure.
+    var word: String {
+        switch self {
+        case .starting: "Starting"
+        case .recording: "Recording"
+        case .paused: "Paused"
+        case .finishing: "Finishing"
+        case .finished: "Saved"
+        case .failed: "Failed"
+        }
+    }
+}
+
+extension MeetingSpeaker {
+    /// What the header calls the track this speaker comes from.
+    var trackName: String {
+        switch self {
+        case .me: "Your microphone"
+        case .others: "Call audio"
+        }
+    }
+}
+
+// MARK: - Digest
+
+/// The board's pure arithmetic: aggregation, first sentences, clocks. Static and free of views so
+/// the tests can reach it.
+enum MeetingDigest {
+
+    /// Every decision across the cards, oldest first, each exact text once.
+    static func decisions(_ cards: [MeetingCard]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for card in cards.sorted(by: { $0.from < $1.from }) {
+            for decision in card.decisions where seen.insert(decision).inserted {
+                out.append(decision)
+            }
+        }
+        return out
+    }
+
+    /// Every to-do across the cards, oldest first, each exact text once. When a later card repeats
+    /// a to-do and names its owner where the first did not, the owner is kept: the second mention is
+    /// the one that answered "who".
+    static func actions(_ cards: [MeetingCard]) -> [MeetingAction] {
+        var index: [String: Int] = [:]
+        var out: [MeetingAction] = []
+        for card in cards.sorted(by: { $0.from < $1.from }) {
+            for action in card.actions {
+                if let at = index[action.text] {
+                    if out[at].owner == nil, let owner = action.owner { out[at].owner = owner }
+                } else {
+                    index[action.text] = out.count
+                    out.append(action)
+                }
+            }
+        }
+        return out
+    }
+
+    /// The summary's first sentence, for a list row. Falls back to the whole (trimmed) text when
+    /// there is no sentence boundary to find.
+    static func firstSentence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var first: String?
+        trimmed.enumerateSubstrings(in: trimmed.startIndex..., options: .bySentences) { sub, _, _, stop in
+            if let sub, !sub.trimmingCharacters(in: .whitespaces).isEmpty {
+                first = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                stop = true
+            }
+        }
+        return first ?? trimmed
+    }
+
+    /// `mm:ss` from the meeting's start, minutes unbounded — the same five glyphs as a card's range,
+    /// and the same form `SegmentCounter(.duration)` prints in the header, so every time on the board
+    /// is in one unit. `String(format:)` for the reason `SegmentCounter` gives: this machine's locale
+    /// is `en_ID`.
+    static func clock(_ seconds: TimeInterval) -> String {
+        let total = Int(max(0, seconds))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    /// "Updated 1:20 ago", or "Updated just now" inside the first ten seconds.
+    static func updatedAgo(_ date: Date?, now: Date) -> String? {
+        guard let date else { return nil }
+        let seconds = Int(max(0, now.timeIntervalSince(date)))
+        if seconds < 10 { return "Updated just now" }
+        return String(format: "Updated %d:%02d ago", seconds / 60, seconds % 60)
+    }
+
+    /// "Started 14:05" — the wall-clock time, for the header.
+    static func startLine(_ date: Date) -> String {
+        "Started \(wallClock(date))"
+    }
+
+    /// `HH:mm`, 24-hour, on a POSIX Gregorian calendar — `TranscriptRow`'s rule, for its reason:
+    /// fixed width, and no locale substituting its own digit shapes.
+    static func wallClock(_ date: Date) -> String {
+        let parts = posixCalendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    private static let posixCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        return calendar
+    }()
+}
+
+// MARK: - Shared parts
+
+/// A clock that ticks once a second in the app and holds still in the render harness.
+///
+/// Only the views that print a time sit inside one, so the whole board is not re-evaluated every
+/// second just to move a counter.
+struct MeetingTicking<Content: View>: View {
+    let fixedNow: Date?
+    let running: Bool
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        if let fixedNow {
+            content(fixedNow)
+        } else {
+            TimelineView(.animation(minimumInterval: 1, paused: !running)) { context in
+                content(context.date)
+            }
+        }
+    }
+}
+
+/// A lit channel with a word in it — `StatusReadout`'s shape for a state `StatusReadout.Condition`
+/// cannot name. Built from the same parts (a `.display` well, a 5pt tell-tale square, silkscreen in
+/// display ink) so it reads as the same instrument.
+struct MeetingLitChannel: View {
+
+    enum Lamp: Hashable {
+        /// Lit: the thing is happening.
+        case lit
+        /// At ghost: waiting, paused, preparing.
+        case dim
+        /// Outlined: off, or nothing to report.
+        case hollow
+        /// Outlined in alert ink.
+        case fault
+    }
+
+    let text: String
+    let lamp: Lamp
+    var template: String?
+
+    @Environment(\.edictIncreasedContrast) private var increasedContrast
+
+    init(_ text: String, lamp: Lamp, template: String? = nil) {
+        self.text = text
+        self.lamp = lamp
+        self.template = template
+    }
+
+    var body: some View {
+        RecessedWell(fill: .display, radius: D.radius.tight, inset: D.space.xs) {
+            HStack(spacing: D.space.xs) {
+                tellTale
+                ZStack(alignment: .leading) {
+                    if let template {
+                        styled(template).hidden().accessibilityHidden(true)
+                    }
+                    styled(text)
+                        .id(text)
+                        .transition(.opacity)
+                }
+                .animation(D.motion.readout, value: text)
+            }
+        }
+        .frame(minHeight: MeetingBoardMetrics.channelHeight)
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private func styled(_ string: String) -> some View {
+        Text(string)
+            .typeStyle(D.type.silkscreen)
+            .foregroundStyle(D.color.displayInk)
+            .lineLimit(1)
+            .dynamicTypeSize(.large)
+    }
+
+    @ViewBuilder
+    private var tellTale: some View {
+        let size = MeetingBoardMetrics.tellTale
+        switch lamp {
+        case .lit:
+            Rectangle().fill(D.color.displayInk).frame(width: size, height: size)
+        case .dim:
+            Rectangle().fill(D.color.displayInk)
+                .opacity(increasedContrast ? 1 : D.opacity.ghost)
+                .frame(width: size, height: size)
+        case .hollow:
+            Rectangle().strokeBorder(D.color.displayInk, lineWidth: D.border.hairline)
+                .frame(width: size, height: size)
+        case .fault:
+            Rectangle().strokeBorder(D.color.alert, lineWidth: D.border.thin)
+                .frame(width: size, height: size)
+        }
+    }
+}
+
+/// One track's live/silent indicator: "YOU · LIVE".
+private struct MeetingTrackChannel: View {
+    let speaker: MeetingSpeaker
+    let live: Bool
+    let problem: Bool
+    let recording: Bool
+
+    var body: some View {
+        MeetingLitChannel("\(speaker.label) · \(word)", lamp: lamp, template: "Them · Silent")
+            .help(problem ? "\(speaker.trackName) has a problem; it is described under the header." : "")
+            .accessibilityLabel("\(speaker.trackName): \(word)")
+    }
+
+    private var word: String {
+        if problem { return "Fault" }
+        if !recording { return "Off" }
+        return live ? "Live" : "Silent"
+    }
+
+    private var lamp: MeetingLitChannel.Lamp {
+        if problem { return .fault }
+        if !recording { return .hollow }
+        return live ? .lit : .hollow
+    }
+}
+
+/// The line under the header for a fault. `AttentionBanner`'s vocabulary: a hollow alert square,
+/// a headline in alert ink, the sentence in secondary ink.
+private struct MeetingAlertStrip: View {
+
+    struct Alert: Hashable {
+        var headline: String
+        var detail: String
+    }
+
+    let alerts: [Alert]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.xs) {
+            ForEach(alerts, id: \.self) { alert in
+                HStack(alignment: .firstTextBaseline, spacing: D.space.md) {
+                    Rectangle()
+                        .strokeBorder(D.color.alert, lineWidth: D.border.medium)
+                        .frame(width: D.size.troughHeight * 2, height: D.size.troughHeight * 2)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
+                    Text(alert.headline)
+                        .typeStyle(D.type.bodyEmphasis)
+                        .foregroundStyle(D.color.alert)
+                        .fixedSize()
+                    Text(alert.detail)
+                        .typeStyle(D.type.explain)
+                        .foregroundStyle(D.color.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, D.space.md)
+        .padding(.vertical, D.space.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A column's content, scrolled in the app and clipped to an edge in the render harness.
+private struct MeetingColumnScroll<Content: View>: View {
+    let unbounded: Bool
+    /// Which end the harness keeps when the content overflows.
+    var keep: Alignment = .top
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if unbounded {
+            content
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: keep)
+                .clipped()
+        } else {
+            ScrollView { content }
+                .scrollContentBackground(.hidden)
+        }
+    }
+}
+
+/// A centred sentence or two in an empty tray, the way the history pane's empty log reads.
+private struct MeetingEmptyTray: View {
+    let heading: String
+    let lines: [String]
+
+    var body: some View {
+        VStack(spacing: D.space.sm) {
+            SilkscreenLabel(heading, weight: .heading, alignment: .center)
+            ForEach(lines, id: \.self) { line in
+                Text(line)
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(D.color.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(D.space.lg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Column 1: transcript
+
+private struct TranscriptColumn: View {
+
+    let state: MeetingLiveState
+    let unbounded: Bool
+
+    /// Starts at the bottom and stays there while the user has not scrolled away.
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var pinned = true
+
+    var body: some View {
+        PanelSurface("Transcript", inset: D.space.wellInset) {
+            RecessedWell(fill: .list, inset: 0) {
+                if state.record.lines.isEmpty && tails.isEmpty {
+                    MeetingEmptyTray(heading: "Listening…", lines: [listeningLine])
+                } else if unbounded {
+                    MeetingColumnScroll(unbounded: true, keep: .bottom) { lines }
+                } else {
+                    scrolling
+                }
+            }
+        }
+        .frame(minWidth: MeetingBoardMetrics.columnMin, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var scrolling: some View {
+        ScrollView { lines }
+            .scrollContentBackground(.hidden)
+            .scrollPosition($position)
+            .defaultScrollAnchor(.bottom)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height
+                    >= geometry.contentSize.height - MeetingBoardMetrics.pinSlack
+            } action: { _, atBottom in
+                pinned = atBottom
+            }
+            .onChange(of: tailKey) { _, _ in
+                guard pinned else { return }
+                position.scrollTo(edge: .bottom)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !pinned {
+                    TapeButton("Latest") {
+                        pinned = true
+                        withAnimation(D.motion.panel) { position.scrollTo(edge: .bottom) }
+                    }
+                    .padding(D.space.sm)
+                    .accessibilityLabel("Scroll to the latest line")
+                    .transition(.opacity)
+                }
+            }
+            .animation(D.motion.readout, value: pinned)
+    }
+
+    /// Lazy in the app, where an hour-long meeting is several hundred lines. Eager in the harness:
+    /// measured, a `LazyVStack` asked for its ideal height under-reported it at 900pt and the clip
+    /// cut the last tail off the bottom of the column.
+    @ViewBuilder
+    private var lines: some View {
+        Group {
+            if unbounded {
+                VStack(alignment: .leading, spacing: D.space.xs) { rows }
+            } else {
+                LazyVStack(alignment: .leading, spacing: D.space.xs) { rows }
+            }
+        }
+        .padding(.horizontal, D.space.rowInset)
+        .padding(.vertical, D.space.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        ForEach(state.record.lines) { line in
+            MeetingLineRow(
+                time: MeetingDigest.clock(line.start),
+                speaker: line.speaker,
+                text: line.text,
+                provisional: false
+            )
+        }
+        ForEach(tails, id: \.speaker) { tail in
+            MeetingLineRow(time: nil, speaker: tail.speaker, text: tail.text, provisional: true)
+        }
+    }
+
+    /// The words still being heard, per track, in a fixed order so the two tails never swap places.
+    private var tails: [(speaker: MeetingSpeaker, text: String)] {
+        MeetingSpeaker.allCases.compactMap { speaker in
+            guard let text = state.volatile[speaker]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            return (speaker, text)
+        }
+    }
+
+    /// Changes whenever something is appended at the bottom.
+    private var tailKey: Int {
+        var hasher = Hasher()
+        hasher.combine(state.record.lines.count)
+        for tail in tails { hasher.combine(tail.text) }
+        return hasher.finalize()
+    }
+
+    private var listeningLine: String {
+        let parts = MeetingSpeaker.allCases.map { speaker in
+            "\(speaker.label): \((state.trackLive[speaker] ?? false) ? "live" : "silent")"
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// `04:12  You   …`. A fixed-pitch time column and a fixed speaker column, so the text column has
+/// one left edge to read down.
+private struct MeetingLineRow: View {
+    let time: String?
+    let speaker: MeetingSpeaker
+    let text: String
+    let provisional: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: D.space.sm) {
+            Text(time ?? "··:··")
+                .typeStyle(D.type.counterSmall)
+                .foregroundStyle(D.color.textSecondary)
+                .frame(width: MeetingBoardMetrics.timeColumn, alignment: .leading)
+            Text("\(speaker.label):")
+                .typeStyle(D.type.bodyEmphasis)
+                .foregroundStyle(speaker == .me ? D.color.textPrimary : D.color.textSecondary)
+                .frame(width: MeetingBoardMetrics.speakerColumn, alignment: .leading)
+            Text(text)
+                .typeStyle(D.type.body)
+                .italic(provisional)
+                .foregroundStyle(provisional ? D.color.textSecondary : D.color.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(provisional ? "\(speaker.label), still speaking: \(text)" : "\(speaker.label): \(text)")
+    }
+}
+
+// MARK: - Column 2: pointers
+
+private struct PointersColumn: View {
+
+    let state: MeetingLiveState
+    let unbounded: Bool
+
+    var body: some View {
+        PanelSurface("Pointers", inset: D.space.wellInset) {
+            VStack(alignment: .leading, spacing: D.space.sm) {
+                status
+                RecessedWell(fill: .list, inset: 0) {
+                    if cards.isEmpty {
+                        MeetingEmptyTray(heading: notesUnavailable ? "No pointers" : "No pointers yet",
+                                         lines: [emptyLine])
+                    } else {
+                        MeetingColumnScroll(unbounded: unbounded) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                // Newest first, directly under the notes readout: the eye is already
+                                // on the line that says the next card is coming, and that is where
+                                // it lands. The transcript is the log that grows downwards; this is
+                                // a stack of notes with the latest on top.
+                                ForEach(Array(cards.enumerated()), id: \.element.id) { offset, card in
+                                    if offset > 0 { SeamDivider(.horizontal) }
+                                    MeetingCardView(card: card, number: cards.count - offset)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(minWidth: MeetingBoardMetrics.columnMin, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var cards: [MeetingCard] {
+        state.record.cards.filter { !$0.isEmpty }.sorted { $0.from > $1.from }
+    }
+
+    /// The status line above already says why; the tray says only what still works.
+    private var emptyLine: String {
+        notesUnavailable
+            ? "The transcript is still being kept, and is saved with the meeting."
+            : "First pointers after about 2 minutes of talk."
+    }
+
+    private var notesUnavailable: Bool {
+        if case .unavailable = state.notesStatus { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        let (word, lamp, sentence, isFault) = statusParts
+        VStack(alignment: .leading, spacing: D.space.xs) {
+            MeetingLitChannel(word, lamp: lamp, template: "Next notes at 000:00")
+            if let sentence {
+                Text(sentence)
+                    .typeStyle(D.type.explain)
+                    .foregroundStyle(isFault ? D.color.alert : D.color.textSecondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var statusParts: (String, MeetingLitChannel.Lamp, String?, Bool) {
+        switch state.notesStatus {
+        case .idle:
+            return state.phase == .finished
+                ? ("Notes done", .hollow, nil, false)
+                : ("Waiting for talk", .dim, nil, false)
+        case .waiting(let nextAt):
+            guard let nextAt else { return ("Waiting for talk", .dim, nil, false) }
+            let at = nextAt.timeIntervalSince(state.record.startedAt)
+            return ("Next notes at \(MeetingDigest.clock(at))", .dim, nil, false)
+        case .writing:
+            return ("Writing pointers…", .lit, nil, false)
+        case .failed(let sentence):
+            return ("Notes failed", .fault, sentence + " The next try is automatic.", true)
+        case .unavailable(let sentence):
+            return ("Notes unavailable", .hollow, sentence, false)
+        }
+    }
+}
+
+/// One card: its stretch, its points, what was decided and what someone will do.
+private struct MeetingCardView: View {
+    let card: MeetingCard
+    let number: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: D.space.sm) {
+                Text("\(MeetingDigest.clock(card.from))–\(MeetingDigest.clock(card.to))")
+                    .typeStyle(D.type.counterSmall)
+                    .foregroundStyle(D.color.textPrimary)
+                Spacer(minLength: D.space.xs)
+                SilkscreenLabel("No. \(number)", weight: .tiny)
+            }
+            if !card.points.isEmpty {
+                MeetingBullets(items: card.points.map { .init(text: $0, owner: nil) })
+            }
+            if !card.decisions.isEmpty {
+                MeetingListSection(heading: "Decided", items: card.decisions.map { .init(text: $0, owner: nil) })
+            }
+            if !card.actions.isEmpty {
+                MeetingListSection(heading: "To do", items: card.actions)
+            }
+        }
+        .padding(.horizontal, D.space.rowInset)
+        .padding(.vertical, D.space.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A silkscreened heading over a bullet list.
+private struct MeetingListSection: View {
+    let heading: String
+    let items: [MeetingAction]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.xxs) {
+            SilkscreenLabel(heading, weight: .tiny)
+            MeetingBullets(items: items)
+        }
+    }
+}
+
+/// Bullets with a hanging indent. An owner, when the transcript named one, follows in secondary ink.
+private struct MeetingBullets: View {
+    let items: [MeetingAction]
+    var style: D.TypeStyle = D.type.body
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.xxs) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .firstTextBaseline, spacing: D.space.xs) {
+                    Text("•")
+                        .typeStyle(style)
+                        .foregroundStyle(D.color.textSecondary)
+                    line(item)
+                        .typeStyle(style)
+                        .foregroundStyle(D.color.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    private func line(_ item: MeetingAction) -> Text {
+        guard let owner = item.owner else { return Text(item.text) }
+        return Text("\(item.text) \(Text("— \(owner)").foregroundStyle(D.color.textSecondary))")
+    }
+}
+
+// MARK: - Column 3: so far
+
+private struct SoFarColumn: View {
+
+    let state: MeetingLiveState
+    let unbounded: Bool
+    let fixedNow: Date?
+
+    var body: some View {
+        PanelSurface("So far", inset: D.space.wellInset) {
+            RecessedWell(fill: .list, inset: 0) {
+                if summary.isEmpty && decisions.isEmpty && actions.isEmpty {
+                    if case .unavailable = state.notesStatus {
+                        MeetingEmptyTray(
+                            heading: "No summary",
+                            lines: ["The summary needs the same on-device model as the pointers."]
+                        )
+                    } else {
+                        MeetingEmptyTray(
+                            heading: "No summary yet",
+                            lines: ["It is written with the first pointers, then rewritten after each new card."]
+                        )
+                    }
+                } else {
+                    MeetingColumnScroll(unbounded: unbounded) { content }
+                }
+            }
+        }
+        .frame(minWidth: MeetingBoardMetrics.columnMin, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: D.space.md) {
+            MeetingTicking(fixedNow: fixedNow, running: state.phase.isLive) { now in
+                if let line = MeetingDigest.updatedAgo(state.record.summaryUpdatedAt, now: now) {
+                    SilkscreenLabel(state.phase == .finished ? "Final summary" : line, weight: .tiny)
+                }
+            }
+            if !summary.isEmpty {
+                Text(summary)
+                    .typeStyle(MeetingBoardMetrics.summaryType)
+                    .foregroundStyle(D.color.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            if !decisions.isEmpty {
+                SeamDivider(.horizontal)
+                MeetingListSection(heading: "Decided", items: decisions.map { .init(text: $0, owner: nil) })
+            }
+            if !actions.isEmpty {
+                SeamDivider(.horizontal)
+                MeetingListSection(heading: "To do", items: actions)
+            }
+        }
+        .padding(.horizontal, D.space.rowInset)
+        .padding(.vertical, D.space.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var summary: String { state.record.summary.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var decisions: [String] { MeetingDigest.decisions(state.record.cards) }
+    private var actions: [MeetingAction] { MeetingDigest.actions(state.record.cards) }
+}
+
+// MARK: - Read-out mode
+
+/// The teleprompter. The whole window is one lit display: the summary at 30pt on a ~60-character
+/// measure, then what was decided and what is to be done, with one small line at the top saying the
+/// meeting is still recording and for how long.
+///
+/// A `.display` well rather than a `.list` one, deliberately: this is the one place on the board the
+/// text is read *from a distance and aloud*, and display ink on the display fill is the highest
+/// contrast pair the palette has, in both appearances.
+private struct MeetingReadOut: View {
+
+    let state: MeetingLiveState
+    let unbounded: Bool
+    let fixedNow: Date?
+    let leave: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            statusLine
+            SeamDivider(.horizontal, depth: .channel, inset: D.radius.chassis)
+            RecessedWell(fill: .display, radius: D.radius.square, inset: 0) {
+                MeetingColumnScroll(unbounded: unbounded) {
+                    prompter
+                        .frame(maxWidth: MeetingBoardMetrics.readOutMeasure, alignment: .leading)
+                        .padding(.horizontal, D.space.xxxl)
+                        .padding(.vertical, D.space.xxl)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private var statusLine: some View {
+        PanelSurface(material: .brushed, radius: D.radius.square, inset: D.space.md) {
+            HStack(spacing: D.space.md) {
+                HStack(spacing: D.space.xs) {
+                    RecordLamp(lampMode, fitting: .compact)
+                    SilkscreenLabel(state.phase.word)
+                }
+                MeetingTicking(fixedNow: fixedNow, running: state.phase != .finished) { now in
+                    HStack(spacing: D.space.md) {
+                        SegmentCounter(.duration(state.elapsed(at: now)), scale: .small)
+                        if let line = MeetingDigest.updatedAgo(state.record.summaryUpdatedAt, now: now) {
+                            SilkscreenLabel(state.phase == .finished ? "Final summary" : "Summary \(line.lowercasedFirst)",
+                                            weight: .tiny)
+                        }
+                    }
+                }
+                Spacer(minLength: D.space.sm)
+                SilkscreenLabel("Esc leaves", weight: .tiny)
+                TapeButton("Leave read-out", isLatched: false, action: leave)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("Leave read-out mode")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var prompter: some View {
+        let summary = state.record.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decisions = MeetingDigest.decisions(state.record.cards)
+        let actions = MeetingDigest.actions(state.record.cards)
+
+        VStack(alignment: .leading, spacing: D.space.xxl) {
+            if summary.isEmpty {
+                Text("Nothing to read yet. The summary is written with the first pointers, after about two minutes of talk.")
+                    .typeStyle(MeetingBoardMetrics.readOutListType)
+                    .foregroundStyle(D.color.displayInk)
+                    .opacity(D.opacity.ghost)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(summary)
+                    .typeStyle(MeetingBoardMetrics.readOutType)
+                    .foregroundStyle(D.color.displayInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if !decisions.isEmpty {
+                section("Decided", items: decisions.map { .init(text: $0, owner: nil) })
+            }
+            if !actions.isEmpty {
+                section("To do", items: actions)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func section(_ heading: String, items: [MeetingAction]) -> some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            Text(heading)
+                .typeStyle(MeetingBoardMetrics.readOutHeading)
+                .foregroundStyle(D.color.displayInk)
+                .opacity(D.opacity.ghost)
+                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: D.space.sm) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: D.space.md) {
+                        Text("•")
+                        Text(item.owner.map { "\(item.text) — \($0)" } ?? item.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .typeStyle(MeetingBoardMetrics.readOutListType)
+                    .foregroundStyle(D.color.displayInk)
+                }
+            }
+        }
+    }
+
+    private var lampMode: RecordLamp.Mode {
+        switch state.phase {
+        case .starting: .armed
+        case .recording: .recording
+        case .paused, .finishing, .finished: .off
+        case .failed: .fault
+        }
+    }
+}
+
+private extension String {
+    /// "Updated 1:20 ago" → "updated 1:20 ago", for the middle of a phrase.
+    var lowercasedFirst: String {
+        guard let first else { return self }
+        return first.lowercased() + dropFirst()
+    }
+}

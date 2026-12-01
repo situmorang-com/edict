@@ -718,6 +718,9 @@ public final class DictationController {
             _ = settings.redoChord
             _ = settings.microphonePriority
             _ = settings.skipBuiltInMicWhenLidClosed
+            _ = settings.meetingChord
+            _ = settings.meetingDetection
+            _ = settings.meetingIgnoredApps
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -728,6 +731,7 @@ public final class DictationController {
     }
 
     private func settingsChanged() {
+        model?.meetings.applyDetectionSetting()
         // The modifier is part of the binding, so a change to it is a rebind even when the key is the
         // same — without this, turning the shortcut on would leave Shift still cancelling the hold.
         // The refine chord is part of the binding too, and `effectiveRefineChord` can change without
@@ -1749,6 +1753,10 @@ public final class DictationController {
     /// would pass without proving anything. See `ImportLocaleTests.liveDictationWinsTheSlot`.
     var engineForTesting: SpeechEngine { engine }
 
+    /// The one speech engine, shared with meeting recording so both draw on the same locale
+    /// reservations (there are five per process, and they persist across launches).
+    public var speechEngine: SpeechEngine { engine }
+
     /// One file, decoded once and transcribed twice per section.
     ///
     /// Returns `nil` — "not this file" — rather than throwing whenever the feature simply does not
@@ -2048,7 +2056,7 @@ public final class DictationController {
                 switch action {
                 case .pasteLast: self?.pasteLastTranscript()
                 case .redoOtherLanguage: self?.redoInOtherLanguage()
-                case .meeting: break
+                case .meeting: self?.model?.meetings.toggleFromShortcut()
                 }
             }
         }
@@ -2057,6 +2065,7 @@ public final class DictationController {
         // can only ever say so would be taking the key from every other app for nothing.
         let redo = settings.redoEnabled && settings.effectiveSecondaryLocaleIdentifier != nil
         shortcuts.set(redo ? settings.redoChord : nil, for: .redoOtherLanguage)
+        shortcuts.set(settings.meetingChord, for: .meeting)
     }
 
     /// Type the newest dictation again, into whatever has focus now.

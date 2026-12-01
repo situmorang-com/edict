@@ -1,0 +1,311 @@
+import Foundation
+import Observation
+
+// The shared vocabulary of meeting recording. Every meeting file — capture, transcription, notes,
+// detection, the board — speaks these types, so they live in Data/ and depend on nothing.
+//
+// A meeting is not a dictation. Nothing is typed anywhere; the transcript, the pointers and the
+// running summary live in the meeting's own folder (`MeetingStore`), never in `history.json`, and
+// none of their text is ever logged — counts and durations only, as everywhere else in Edict.
+
+// MARK: - Who spoke
+
+/// Which audio track a line came from.
+///
+/// Edict records the user's microphone and the call app's sound as two separate tracks, so "you"
+/// and "the others" are known from the wiring, with no speaker model involved. Telling the others
+/// apart from each other is the after-call pass's job (`transcribe-meeting`), not the live board's.
+public enum MeetingSpeaker: String, Codable, CodingKeyRepresentable, Sendable, Hashable, CaseIterable {
+    /// The user's microphone.
+    case me
+    /// The call app's output — everyone else on the call.
+    case others
+
+    public var label: String {
+        switch self {
+        case .me: "You"
+        case .others: "Them"
+        }
+    }
+}
+
+// MARK: - The apps a meeting can come from
+
+/// A call app Edict knows how to recognise. Used by detection to name what it found and by the
+/// recorder to choose which processes' sound to capture.
+public enum MeetingApp: String, Codable, Sendable, Hashable, CaseIterable {
+    case zoom
+    case teams
+    case webex
+    /// Google Meet, Teams, Zoom or another meeting in a browser tab.
+    case browser
+    case whatsapp
+    /// Started by hand with no app in particular: Edict captures all system audio.
+    case other
+
+    public var displayName: String {
+        switch self {
+        case .zoom: "Zoom"
+        case .teams: "Microsoft Teams"
+        case .webex: "Webex"
+        case .browser: "Browser meeting"
+        case .whatsapp: "WhatsApp"
+        case .other: "Meeting"
+        }
+    }
+
+    /// Bundle identifiers of the app's own processes. A process whose bundle id *starts with* one of
+    /// these belongs to the app (Teams and Zoom run audio in helper processes whose ids extend the
+    /// main one). Empty for `.browser` and `.other`, whose audio source is chosen at run time.
+    public var bundleIDPrefixes: [String] {
+        switch self {
+        case .zoom: ["us.zoom."]
+        case .teams: ["com.microsoft.teams"]
+        case .webex: ["com.cisco.webex", "Cisco-Systems.Spark"]
+        case .whatsapp: ["net.whatsapp.WhatsApp", "desktop.WhatsApp"]
+        case .browser, .other: []
+        }
+    }
+
+    /// Browsers whose tabs can hold a meeting. Audio for a tab is produced by a helper process whose
+    /// bundle id extends one of these.
+    public static let browserBundleIDPrefixes = [
+        "com.google.Chrome", "com.apple.Safari", "com.apple.WebKit", "company.thebrowser.Browser",
+        "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox",
+    ]
+
+    /// The app a bundle identifier belongs to, or `nil` for one Edict does not watch.
+    public static func app(forBundleID id: String) -> MeetingApp? {
+        for app in [MeetingApp.zoom, .teams, .webex, .whatsapp]
+        where app.bundleIDPrefixes.contains(where: { id.hasPrefix($0) }) {
+            return app
+        }
+        if browserBundleIDPrefixes.contains(where: { id.hasPrefix($0) }) { return .browser }
+        return nil
+    }
+}
+
+// MARK: - The record
+
+/// One finished stretch of speech on one track.
+public struct MeetingLine: Codable, Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var speaker: MeetingSpeaker
+    /// Seconds from the start of the meeting.
+    public var start: TimeInterval
+    public var end: TimeInterval
+    public var text: String
+
+    public init(id: UUID = UUID(), speaker: MeetingSpeaker, start: TimeInterval, end: TimeInterval, text: String) {
+        self.id = id
+        self.speaker = speaker
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+
+    public var wordCount: Int { text.split(whereSeparator: \.isWhitespace).count }
+
+    /// Put `line` into `lines` in order of when it was said.
+    ///
+    /// Lines do not arrive in that order. Each track finalizes on its own schedule, and the user's
+    /// track waits a second in the mute holding buffer — so a line of the user's from 07:26 can
+    /// arrive after the others' line from 08:31, and appended it was shown, and saved, last.
+    /// Scans from the end, where nearly every line belongs.
+    public static func insert(_ line: MeetingLine, into lines: inout [MeetingLine]) {
+        var index = lines.endIndex
+        while index > lines.startIndex, lines[index - 1].start > line.start { index -= 1 }
+        lines.insert(line, at: index)
+    }
+}
+
+/// Something someone committed to doing.
+public struct MeetingAction: Codable, Sendable, Hashable {
+    public var text: String
+    /// Who said they would do it, only when the transcript names them. Never guessed.
+    public var owner: String?
+
+    public init(text: String, owner: String? = nil) {
+        self.text = text
+        self.owner = owner
+    }
+}
+
+/// The pointers jotted down for one stretch of the meeting.
+public struct MeetingCard: Codable, Sendable, Hashable, Identifiable {
+    public var id: UUID
+    /// The stretch it covers, in seconds from the start.
+    public var from: TimeInterval
+    public var to: TimeInterval
+    public var points: [String]
+    public var decisions: [String]
+    public var actions: [MeetingAction]
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(), from: TimeInterval, to: TimeInterval,
+        points: [String] = [], decisions: [String] = [], actions: [MeetingAction] = [],
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.from = from
+        self.to = to
+        self.points = points
+        self.decisions = decisions
+        self.actions = actions
+        self.createdAt = createdAt
+    }
+
+    public var isEmpty: Bool { points.isEmpty && decisions.isEmpty && actions.isEmpty }
+}
+
+/// Where the after-call accurate pass stands.
+public enum MeetingAccuratePass: Codable, Sendable, Hashable {
+    /// Not asked for, or the tool is not installed.
+    case none
+    case running
+    /// Finished; the file name of its transcript inside the meeting folder.
+    case done(file: String)
+    case failed(reason: String)
+}
+
+/// Everything kept about one meeting. Saved as `meeting.json` in the meeting's folder, next to its
+/// audio tracks.
+public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var title: String
+    public var app: MeetingApp
+    public var startedAt: Date
+    public var endedAt: Date?
+    /// The language the live transcription ran in, e.g. `en-US`.
+    public var localeIdentifier: String
+    public var lines: [MeetingLine]
+    public var cards: [MeetingCard]
+    /// The running summary: rewritten after each card, final once the meeting ends.
+    public var summary: String
+    public var summaryUpdatedAt: Date?
+    /// Audio track file names inside the meeting folder, by speaker.
+    public var audioFiles: [MeetingSpeaker: String]
+    public var accuratePass: MeetingAccuratePass
+
+    public init(
+        id: UUID = UUID(), title: String, app: MeetingApp, startedAt: Date = Date(),
+        endedAt: Date? = nil, localeIdentifier: String, lines: [MeetingLine] = [],
+        cards: [MeetingCard] = [], summary: String = "", summaryUpdatedAt: Date? = nil,
+        audioFiles: [MeetingSpeaker: String] = [:], accuratePass: MeetingAccuratePass = .none
+    ) {
+        self.id = id
+        self.title = title
+        self.app = app
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.localeIdentifier = localeIdentifier
+        self.lines = lines
+        self.cards = cards
+        self.summary = summary
+        self.summaryUpdatedAt = summaryUpdatedAt
+        self.audioFiles = audioFiles
+        self.accuratePass = accuratePass
+    }
+
+    public var duration: TimeInterval? { endedAt.map { $0.timeIntervalSince(startedAt) } }
+    public var wordCount: Int { lines.reduce(0) { $0 + $1.wordCount } }
+}
+
+// MARK: - Live state, observed by the board
+
+/// The state of the meeting in progress, as the board draws it.
+///
+/// Owned and mutated by the app layer's meeting controller on the main actor; the board only reads
+/// it and calls back through `MeetingBoardActions`. Kept here, in Data/, so the views and the
+/// controller can be built and tested apart.
+@MainActor @Observable
+public final class MeetingLiveState {
+
+    public enum Phase: Sendable, Hashable {
+        /// Asking for permissions, preparing the language model and the audio taps.
+        case starting
+        case recording
+        case paused
+        /// Stopped; the last card and the final summary are being written.
+        case finishing
+        /// Saved. The board stays open on the finished meeting.
+        case finished
+        case failed(String)
+
+        public var isLive: Bool { self == .recording || self == .paused }
+    }
+
+    /// What the notes writer is doing, shown on the pointers column.
+    public enum NotesStatus: Sendable, Hashable {
+        case idle
+        /// Waiting for enough new talk; the date the next card is due at the earliest.
+        case waiting(nextAt: Date?)
+        case writing
+        /// The last attempt failed; the sentence says why. The next attempt is automatic.
+        case failed(String)
+        /// The on-device model is not available on this Mac; the sentence says why.
+        case unavailable(String)
+    }
+
+    public var record: MeetingRecord
+    public var phase: Phase
+    /// The provisional words still being heard on each track, shown greyed after the last line.
+    public var volatile: [MeetingSpeaker: String]
+    public var notesStatus: NotesStatus
+    /// Whether each track is delivering sound, for a live/silent indicator.
+    public var trackLive: [MeetingSpeaker: Bool]
+    /// A sentence for a problem with one track ("Call audio is not permitted…"), or nil.
+    public var trackProblem: [MeetingSpeaker: String]
+    /// Whether Edict is recording the user's voice right now, and why not when it isn't.
+    public var micStatus: MeetingMicStatus = .recording
+
+    public init(record: MeetingRecord, phase: Phase = .starting) {
+        self.record = record
+        self.phase = phase
+        self.volatile = [:]
+        self.notesStatus = .idle
+        self.trackLive = [:]
+        self.trackProblem = [:]
+    }
+
+    /// Seconds since the meeting started, for a clock. Paused time is included.
+    public func elapsed(at now: Date = Date()) -> TimeInterval {
+        (record.endedAt ?? now).timeIntervalSince(record.startedAt)
+    }
+}
+
+/// What the board can ask the controller to do.
+public struct MeetingBoardActions {
+    public var stop: @MainActor () -> Void
+    public var pauseOrResume: @MainActor () -> Void
+    /// Write a card now from whatever is new, without waiting for the interval.
+    public var notesNow: @MainActor () -> Void
+    public var rename: @MainActor (String) -> Void
+    public var revealFolder: @MainActor () -> Void
+    public var copyMarkdown: @MainActor () -> Void
+    /// The board's MUTE ME key: stop or resume recording the user, whatever the call app says.
+    public var toggleMuteMe: @MainActor () -> Void
+    /// RECORD ME: record the user for this meeting even though the call app's mute state is unreadable.
+    public var recordMeAnyway: @MainActor () -> Void
+
+    public init(
+        stop: @escaping @MainActor () -> Void = {},
+        pauseOrResume: @escaping @MainActor () -> Void = {},
+        notesNow: @escaping @MainActor () -> Void = {},
+        rename: @escaping @MainActor (String) -> Void = { _ in },
+        revealFolder: @escaping @MainActor () -> Void = {},
+        copyMarkdown: @escaping @MainActor () -> Void = {},
+        toggleMuteMe: @escaping @MainActor () -> Void = {},
+        recordMeAnyway: @escaping @MainActor () -> Void = {}
+    ) {
+        self.toggleMuteMe = toggleMuteMe
+        self.recordMeAnyway = recordMeAnyway
+        self.stop = stop
+        self.pauseOrResume = pauseOrResume
+        self.notesNow = notesNow
+        self.rename = rename
+        self.revealFolder = revealFolder
+        self.copyMarkdown = copyMarkdown
+    }
+}

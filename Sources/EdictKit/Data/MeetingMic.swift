@@ -1,0 +1,174 @@
+import Foundation
+
+// Whether the user's own voice may be recorded at this moment of a meeting.
+//
+// The promise this file keeps: **when the user is muted in the call, Edict does not record their
+// voice.** Edict hears the microphone through its own audio engine, not through the call app, so a
+// mute button in Zoom does nothing to Edict's copy. Edict therefore reads the call app's mute state
+// and closes its own microphone track to match — and, because that reading arrives a moment late,
+// holds the microphone's audio back for a second so the words spoken just before the mute can be
+// thrown away rather than kept.
+
+// MARK: - What the call app says
+
+/// The user's microphone as the call app has it.
+public enum CallMicState: String, Sendable, Hashable {
+    /// The app shows its unmute control (so it is muted), or it is not taking microphone audio at all.
+    case muted
+    /// The app shows its mute control and is taking microphone audio.
+    case live
+    /// Edict could not tell — the app's controls could not be read.
+    case unknown
+}
+
+/// Reads a call app's microphone button label and says what state it shows.
+///
+/// A mute *button* names the action it will take: "Unmute" is on screen while muted, "Mute" while
+/// live. The labels are the ones the apps put on their controls for accessibility — Zoom ("Unmute
+/// audio"), Teams ("Unmute mic", "Mute (⌘+Shift+M)"), Google Meet ("Turn on microphone"), WhatsApp
+/// ("Unmute") — plus their Indonesian versions. Pure, so the vocabulary is tested on its own.
+public enum CallMuteLabel {
+
+    /// Words in a label that rule it out: these mute something other than the user's microphone.
+    static let unrelated = [
+        "all", "everyone", "semua", "notification", "notifikasi", "chat", "obrolan", "conversation",
+        "percakapan", "participant", "peserta", "speaker", "video", "camera", "kamera", "sound effect",
+        "ringtone", "nada dering", "group", "grup", "channel", "saluran",
+    ]
+
+    /// The state a control's label shows, or `nil` when the label is not a microphone mute control.
+    public static func state(forLabel raw: String) -> CallMicState? {
+        let label = raw.lowercased()
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, label.count <= 80 else { return nil }
+        if unrelated.contains(where: { label.contains($0) }) { return nil }
+        // Status words, not actions: "Muted" on a badge says the state the other way round from a
+        // button, and reading it as a button would invert the answer. Left alone.
+        if label.hasPrefix("muted") || label.hasPrefix("unmuted") || label.contains("you are muted")
+            || label.contains("you're muted") { return nil }
+
+        // Google Meet names the microphone rather than the mute.
+        if label.hasPrefix("turn on microphone") || label.hasPrefix("turn on mic")
+            || label.hasPrefix("aktifkan mikrofon") || label.hasPrefix("nyalakan mikrofon") {
+            return .muted
+        }
+        if label.hasPrefix("turn off microphone") || label.hasPrefix("turn off mic")
+            || label.hasPrefix("nonaktifkan mikrofon") || label.hasPrefix("matikan mikrofon") {
+            return .live
+        }
+        // Zoom's Indonesian client: "Bunyikan" unmutes, "Bisukan" mutes.
+        if label.hasPrefix("bunyikan") || label.hasPrefix("aktifkan suara") { return .muted }
+        if label.hasPrefix("bisukan") || label.hasPrefix("matikan suara") { return .live }
+
+        if label.hasPrefix("unmute") { return .muted }
+        if label.hasPrefix("mute") { return .live }
+        return nil
+    }
+}
+
+// MARK: - The decision
+
+/// What Edict does with the user's microphone track, and the sentence the board shows for it.
+public enum MeetingMicStatus: Sendable, Hashable {
+    /// Recording the user.
+    case recording
+    /// Not recording: muted in the call app.
+    case mutedInCall(app: String)
+    /// Not recording: the user pressed MUTE ME on the board.
+    case mutedInEdict
+    /// Not recording: Edict cannot read the call app's mute state, and does not record the user
+    /// unless told to.
+    case unsure(app: String)
+
+    public var isRecording: Bool { self == .recording }
+
+    /// One line for the board, or `nil` while recording normally.
+    public var sentence: String? {
+        switch self {
+        case .recording: nil
+        case .mutedInCall(let app): "Muted in \(app) — Edict is not recording you."
+        case .mutedInEdict: "Muted in Edict — not recording you."
+        case .unsure(let app):
+            "Edict can't see whether you're muted in \(app), so it is not recording you. "
+                + "Choose RECORD ME to record yourself anyway."
+        }
+    }
+}
+
+public enum MeetingMicPolicy {
+
+    /// - Parameters:
+    ///   - app: the call app's display name, or `nil` for a meeting started by hand with no call app,
+    ///     where there is no mute to follow.
+    ///   - call: what the call app shows.
+    ///   - mutedInEdict: the board's MUTE ME key.
+    ///   - recordWhenUnsure: the user chose RECORD ME for this meeting, or the setting says so.
+    public static func status(app: String?, call: CallMicState, mutedInEdict: Bool, recordWhenUnsure: Bool) -> MeetingMicStatus {
+        if mutedInEdict { return .mutedInEdict }
+        guard let app else { return .recording }
+        switch call {
+        case .live: return .recording
+        case .muted: return .mutedInCall(app: app)
+        case .unknown: return recordWhenUnsure ? .recording : .unsure(app: app)
+        }
+    }
+}
+
+// MARK: - The holding buffer
+
+/// Holds each microphone buffer for `delay` seconds before it is recorded, so that when a mute is
+/// noticed late the audio from just before it can still be discarded.
+///
+/// The call app's mute state is read every half second; the delay is twice that, so everything
+/// captured between the user pressing mute and Edict noticing is still in here when the gate closes.
+/// The cost is that the user's lines appear on the board a second later than the others'.
+public struct MicHoldingBuffer<Payload> {
+
+    public let delay: Double
+    private var held: [(at: Double, payload: Payload)] = []
+    public private(set) var isOpen = true
+
+    public init(delay: Double = 1.0) {
+        self.delay = delay
+    }
+
+    /// Add a buffer captured at `at` (seconds on any steady clock) and return those old enough to
+    /// record now, oldest first. While closed, nothing is kept.
+    public mutating func push(_ payload: Payload, at: Double) -> [Payload] {
+        guard isOpen else { return [] }
+        held.append((at, payload))
+        return release(now: at)
+    }
+
+    /// Buffers older than `delay` at `now`.
+    public mutating func release(now: Double) -> [Payload] {
+        let ready = held.prefix { now - $0.at >= delay }
+        held.removeFirst(ready.count)
+        return ready.map(\.payload)
+    }
+
+    /// Stop recording: everything still held is discarded, unrecorded. Returns how many buffers
+    /// were dropped, for a count in the log.
+    @discardableResult
+    public mutating func close() -> Int {
+        isOpen = false
+        let dropped = held.count
+        held.removeAll()
+        return dropped
+    }
+
+    public mutating func open() {
+        isOpen = true
+    }
+
+    /// At the end of the meeting or a pause: everything held, if the gate is open.
+    public mutating func drain() -> [Payload] {
+        defer { held.removeAll() }
+        return isOpen ? held.map(\.payload) : []
+    }
+
+    public var heldCount: Int { held.count }
+}
+
+extension MicHoldingBuffer: Sendable where Payload: Sendable {}

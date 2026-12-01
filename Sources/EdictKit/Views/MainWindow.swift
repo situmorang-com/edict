@@ -10,7 +10,7 @@ import SwiftUI
 /// opens a *different window* is exactly the indirection a user in trouble cannot follow. The pane
 /// is the same view the Settings window embeds.
 enum Pane: String, CaseIterable, Identifiable, Hashable {
-    case history, imports, dictionary, permissions
+    case history, imports, meetings, dictionary, permissions
 
     var id: String { rawValue }
 
@@ -19,6 +19,7 @@ enum Pane: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .history: "History"
         case .imports: "Import"
+        case .meetings: "Meetings"
         case .dictionary: "Dictionary"
         case .permissions: "Permissions"
         }
@@ -126,6 +127,16 @@ public struct MainWindow: View {
             // read is the one locale operation that cannot leak a slot. Asked here rather than in
             // the pane because the pane is pure: it takes rows and closures, never a store.
             .task { await model.importQueue.loadSupportedLocales() }
+        case .meetings:
+            MeetingsPane(
+                meetings: model.meetings.store.meetings,
+                isRecording: model.meetings.isRecording,
+                onRecord: { model.meetings.start(app: .other) },
+                onOpen: { model.meetings.open($0) },
+                onDelete: { model.meetings.delete($0) },
+                onOpenBoard: { model.meetings.showBoard() },
+                unbounded: unbounded
+            )
         case .dictionary: DictionaryPane(model: model)
         case .permissions: PermissionsPane(model: model, unbounded: unbounded)
         }

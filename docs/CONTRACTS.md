@@ -498,6 +498,14 @@ Named exceptions, because the directory owner is the wrong one:
 | `Engine/ImportQueue.swift` | **import** | |
 | `Engine/MeetingMethod.swift` | **import** | Runs an external command; amendment 51 |
 
+**Meeting recording** (2026-11-30) follows the directory rule: `Data/Meeting.swift` (the shared
+types and `MeetingLiveState`), `Data/MeetingDetection.swift`, `Data/MeetingNotesPolicy.swift` and
+`Data/MeetingStore.swift` are **data**; `Engine/MeetingDetector.swift`, `Engine/CallAudioTap.swift`,
+`Engine/MeetingRecorder.swift`, `Engine/MeetingNotesWriter.swift` and `Engine/MeetingNotesCheck.swift`
+are **engine**; `App/MeetingController.swift` is **app**; the `Meeting*` views are **views**. Two
+rules hold across them: a meeting's text never goes into `history.json` or a log (it lives in
+`<support>/meetings/<folder>/meeting.json`), and nothing records without the user's click.
+
 A test file is owned by whoever owns the source it exercises. `Tests/EdictKitTests/` has no owner of
 its own.
 
@@ -670,6 +678,11 @@ public final class Settings {
 > | `screenBiasing` | **`false`** |
 > | `mixedLanguageDictation` | **`false`** — the both-language reading of a dictation of 4 s or more |
 > | `appLanguageChoices`, `importRereadsSecondLanguage`, `watchFolderPath` | stored, **not yet read by anything and not shown in Settings** |
+> | `meetingDetection` | `true` — only ever *offers* to record; nothing records without a click |
+> | `meetingIgnoredApps` | `[]` ("Don't ask for …") |
+> | `meetingChord` | `⌃⌥M` (`GlobalChord.meetingChoices`) — start or stop a meeting with all system audio |
+> | `meetingLanguage` | `.primary` |
+> | `meetingAccuratePass` | `true` — a no-op without `transcribe-meeting` |
 
 `Settings` persists to `UserDefaults.standard` under the `edict.` key prefix, writing on `didSet`.
 

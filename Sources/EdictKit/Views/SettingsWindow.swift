@@ -97,6 +97,7 @@ public struct SettingsWindow: View {
                 ShortcutsSection(settings: model.settings)
                 MicrophoneSection(settings: model.settings, preloadedDevices: preloadedDevices)
                 SendingSection(settings: model.settings, history: model.history)
+                MeetingsSection(settings: model.settings)
                 RefineSection(model: model)
                 RefineSelectionSection(settings: model.settings)
                 ImportSection(settings: model.settings)
@@ -903,6 +904,86 @@ private struct SendingSection: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if phrases != settings.sendPhrases { settings.sendPhrases = phrases }
+    }
+}
+
+// MARK: - Meetings
+
+/// Meeting recording: whether Edict watches for calls, the shortcut, and the language.
+private struct MeetingsSection: View {
+
+    let settings: Settings
+
+    var body: some View {
+        PanelSurface("Meetings") {
+            VStack(alignment: .leading, spacing: D.space.md) {
+                RockerSwitch("Offer to record calls", isOn: Binding(
+                    get: { settings.meetingDetection }, set: { settings.meetingDetection = $0 }),
+                             caption: "When a call starts in Zoom, Teams, Webex, WhatsApp or a browser "
+                                    + "meeting, Edict asks whether to record it. It never starts on its own.")
+
+                if !settings.meetingIgnoredApps.isEmpty {
+                    VStack(alignment: .leading, spacing: D.space.sm) {
+                        SilkscreenLabel("Not asked about", weight: .tiny)
+                            .silkscreenDecorative()
+                        HStack(spacing: D.space.sm) {
+                            ForEach(settings.meetingIgnoredApps.sorted { $0.rawValue < $1.rawValue }, id: \.self) { app in
+                                TapeButton(role: .neutral, action: { settings.meetingIgnoredApps.remove(app) }) {
+                                    Text("Ask again: " + app.displayName)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .disabled(!settings.meetingDetection)
+                    .opacity(settings.meetingDetection ? 1 : D.opacity.disabled)
+                }
+
+                VStack(alignment: .leading, spacing: D.space.sm) {
+                    SilkscreenLabel("Start or stop a meeting by hand", weight: .tiny)
+                        .silkscreenDecorative()
+                    HStack(spacing: D.space.sm) {
+                        ForEach(GlobalChord.meetingChoices) { chord in
+                            TapeButton(role: .neutral, isLatched: settings.meetingChord == chord,
+                                       action: { settings.meetingChord = chord }) {
+                                Text(chord.glyphs)
+                            }
+                            .accessibilityAddTraits(settings.meetingChord == chord ? .isSelected : [])
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                if let second = settings.effectiveSecondaryLocaleIdentifier {
+                    VStack(alignment: .leading, spacing: D.space.sm) {
+                        SilkscreenLabel("Meeting language", weight: .tiny)
+                            .silkscreenDecorative()
+                        HStack(spacing: D.space.sm) {
+                            TapeButton(role: .neutral, isLatched: settings.meetingLanguage == .primary,
+                                       action: { settings.meetingLanguage = .primary }) {
+                                Text(Locale.current.localizedString(forIdentifier: settings.localeIdentifier)
+                                     ?? settings.localeIdentifier)
+                            }
+                            TapeButton(role: .neutral, isLatched: settings.meetingLanguage == .secondary,
+                                       action: { settings.meetingLanguage = .secondary }) {
+                                Text(Locale.current.localizedString(forIdentifier: second) ?? second)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        Text("The live transcript follows one language. A call that mixes both is read "
+                             + "properly by the after-call pass.")
+                            .typeStyle(D.type.explain)
+                            .foregroundStyle(D.color.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                RockerSwitch("Accurate transcript after the call", isOn: Binding(
+                    get: { settings.meetingAccuratePass }, set: { settings.meetingAccuratePass = $0 }),
+                             caption: "Runs transcribe-meeting over the recording, with speaker labels, "
+                                    + "when it is installed. Slow: about 1.5 minutes per 5 of audio.")
+            }
+        }
     }
 }
 
@@ -1748,6 +1829,7 @@ public enum DualLocaleFixtures {
                 ShortcutsSection(settings: model.settings)
                 MicrophoneSection(settings: model.settings, preloadedDevices: microphones)
                 SendingSection(settings: model.settings, history: model.history)
+                MeetingsSection(settings: model.settings)
             }
             .padding(D.space.md)
         }
@@ -1755,15 +1837,17 @@ public enum DualLocaleFixtures {
         return [
             // The panels added for the comparison work, as shipped and with everything chosen. The
             // second has a remembered microphone that is unplugged, so its row's fallback shows.
-            sheet("settings-new-defaults", CGSize(width: S.column, height: 1_300), newPanels { _ in }),
-            sheet("settings-new-chosen", CGSize(width: S.column, height: 1_300), newPanels { settings in
+            sheet("settings-new-defaults", CGSize(width: S.column, height: 1_800), newPanels { _ in }),
+            sheet("settings-new-chosen", CGSize(width: S.column, height: 1_800), newPanels { settings in
                 settings.redoChord = .controlOptionR
                 settings.mixedLanguageDictation = true
                 settings.quietOtherAudio = .lower
                 settings.microphonePriority = ["contoso-usb-mic", "northwind-headset"]
                 settings.sendPhraseEnabled = true
+                settings.meetingIgnoredApps = [.whatsapp]
+                settings.meetingLanguage = .secondary
             }),
-            sheet("settings-new-no-second-language", CGSize(width: S.column, height: 1_300), newPanels { settings in
+            sheet("settings-new-no-second-language", CGSize(width: S.column, height: 1_800), newPanels { settings in
                 settings.secondaryLocaleEnabled = false
             }),
             sheet("second-language", panel, section(ready())),

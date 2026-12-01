@@ -373,6 +373,10 @@ struct MeetingToolTests {
             """)
         defer { try? FileManager.default.removeItem(at: tool.executable.deletingLastPathComponent()) }
 
+        let temp = FileManager.default.temporaryDirectory.path
+        // Folders already there belong to something else — an earlier run, or the app itself —
+        // and are not this run's to judge.
+        let existing = Set(try FileManager.default.contentsOfDirectory(atPath: temp))
         let started = Shared(false)
         let task = Task {
             try await tool.run(
@@ -386,9 +390,8 @@ struct MeetingToolTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         try #require(started.value)
-        let temp = FileManager.default.temporaryDirectory.path
         let before = try FileManager.default.contentsOfDirectory(atPath: temp)
-            .filter { $0.hasPrefix(MeetingTool.folderPrefix) }
+            .filter { $0.hasPrefix(MeetingTool.folderPrefix) && !existing.contains($0) }
         #expect(!before.isEmpty, "the run's folder should exist while it runs")
 
         let stoppedAt = ContinuousClock.now

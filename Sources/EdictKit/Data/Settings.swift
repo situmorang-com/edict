@@ -212,6 +212,14 @@ public final class Settings {
         /// **On.** After a Whisper import, re-read the stretches the tool marks as probably the
         /// second language, in that language.
         public static let importRereadsSecondLanguage = true
+        /// **On.** Watch for a call starting in Zoom, Teams, Webex, WhatsApp or a browser meeting
+        /// tab and *offer* to record it. Nothing is ever recorded without the user's click.
+        public static let meetingDetection = true
+        public static let meetingChord = GlobalChord.controlOptionM
+        /// Which of the two dictation languages a meeting is transcribed in.
+        public static let meetingLanguage = AppLanguage.primary
+        /// **On.** After a meeting, run `transcribe-meeting` over the recording when it is installed.
+        public static let meetingAccuratePass = true
     }
 
     /// The hard ceiling on contextual strings handed to the analyzer. See `Default.biasingLimit`.
@@ -518,6 +526,34 @@ public final class Settings {
         }
     }
 
+    // MARK: Meetings
+
+    public var meetingDetection: Bool {
+        didSet { write(meetingDetection, .meetingDetection) }
+    }
+
+    /// Apps the user said never to ask about ("Don't ask for Zoom").
+    public var meetingIgnoredApps: Set<MeetingApp> {
+        didSet { write(meetingIgnoredApps.map(\.rawValue).sorted(), .meetingIgnoredApps) }
+    }
+
+    public var meetingChord: GlobalChord {
+        didSet { write(meetingChord.rawValue, .meetingChord) }
+    }
+
+    public var meetingLanguage: AppLanguage {
+        didSet { write(meetingLanguage.rawValue, .meetingLanguage) }
+    }
+
+    /// The locale a meeting is transcribed in: the second language only when one is in force.
+    public var meetingLocaleIdentifier: String {
+        meetingLanguage == .secondary ? (effectiveSecondaryLocaleIdentifier ?? localeIdentifier) : localeIdentifier
+    }
+
+    public var meetingAccuratePass: Bool {
+        didSet { write(meetingAccuratePass, .meetingAccuratePass) }
+    }
+
     public var historyLimit: Int {
         didSet {
             let clamped = Self.historyLimitRange.clamped(to: historyLimit)
@@ -600,6 +636,13 @@ public final class Settings {
         mixedLanguageDictation = bool(.mixedLanguageDictation, Default.mixedLanguageDictation)
         importRereadsSecondLanguage = bool(.importRereadsSecondLanguage, Default.importRereadsSecondLanguage)
         watchFolderPath = defaults.string(forKey: Key.watchFolderPath.storageKey)
+        meetingDetection = bool(.meetingDetection, Default.meetingDetection)
+        meetingIgnoredApps = Set((defaults.object(forKey: Key.meetingIgnoredApps.storageKey) as? [String] ?? [])
+            .compactMap(MeetingApp.init(rawValue:)))
+        meetingChord = GlobalChord(rawValue: string(.meetingChord, Default.meetingChord.rawValue)) ?? Default.meetingChord
+        meetingLanguage = AppLanguage(rawValue: string(.meetingLanguage, Default.meetingLanguage.rawValue))
+            ?? Default.meetingLanguage
+        meetingAccuratePass = bool(.meetingAccuratePass, Default.meetingAccuratePass)
     }
 
     public func resetToDefaults() {
@@ -648,6 +691,11 @@ public final class Settings {
         mixedLanguageDictation = Default.mixedLanguageDictation
         importRereadsSecondLanguage = Default.importRereadsSecondLanguage
         watchFolderPath = nil
+        meetingDetection = Default.meetingDetection
+        meetingIgnoredApps = []
+        meetingChord = Default.meetingChord
+        meetingLanguage = Default.meetingLanguage
+        meetingAccuratePass = Default.meetingAccuratePass
         Log.data.info("Settings reset to defaults")
     }
 
@@ -731,6 +779,7 @@ public final class Settings {
         case appLanguages, appAutoSend, sendPhraseEnabled, sendPhrases
         case suggestRulesFromEdits, screenBiasing, mixedLanguageDictation
         case importRereadsSecondLanguage, watchFolderPath
+        case meetingDetection, meetingIgnoredApps, meetingChord, meetingLanguage, meetingAccuratePass
 
         var storageKey: String { "edict.\(rawValue)" }
     }

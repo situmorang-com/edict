@@ -1,0 +1,684 @@
+import AppKit
+import Foundation
+import Observation
+import SwiftUI
+
+// MARK: - MeetingController
+
+/// Runs meeting recording: the offer when a call starts, the recording itself, the live notes, the
+/// board window, saving, and the accurate pass after the call.
+///
+/// The parts it drives are each built and tested on their own — `MeetingDetector` (is a call on?),
+/// `MeetingRecorder` (two audio tracks, each transcribed live), `MeetingNotesWriter` (pointers and
+/// the running summary, on-device), `MeetingStore` (the meeting's folder). This class only decides
+/// *when* each of them runs, which is why most of it is small state transitions.
+///
+/// **Nothing is ever recorded without a click.** Detection only offers; the offer panel, the board's
+/// RECORD MEETING key and ⌃⌥M are the three ways a recording starts.
+@MainActor @Observable
+public final class MeetingController {
+
+    // MARK: State the views read
+
+    /// The meeting being recorded, or the one just finished while its board is still open.
+    public private(set) var live: MeetingLiveState?
+    /// Saved meetings, newest first.
+    public let store: MeetingStore
+
+    public var isRecording: Bool { live?.phase.isLive == true || live?.phase == .starting }
+
+    // MARK: Collaborators
+
+    @ObservationIgnored private let settings: Settings
+    @ObservationIgnored private let engine: SpeechEngine
+    @ObservationIgnored private let writer = MeetingNotesWriter()
+    @ObservationIgnored private var policy = MeetingNotesPolicy()
+    @ObservationIgnored private var recorder: MeetingRecorder?
+    @ObservationIgnored private var detector: MeetingDetector?
+    @ObservationIgnored private var notesTask: Task<Void, Never>?
+    @ObservationIgnored private var notesInFlight = false
+    @ObservationIgnored private var forceNotes = false
+    @ObservationIgnored private var accurateTask: Task<Void, Never>?
+    @ObservationIgnored private let windows = MeetingWindows()
+    @ObservationIgnored private var endCountdown: Task<Void, Never>?
+    @ObservationIgnored private var micTask: Task<Void, Never>?
+    /// The board's MUTE ME key, for the meeting in progress.
+    @ObservationIgnored private var mutedInEdict = false
+    /// RECORD ME was chosen for this meeting (the call app's mute state could not be read).
+    @ObservationIgnored private var recordMeWhenUnsure = false
+
+    /// How often the call app's mute state is read. Half of `MeetingRecorder.micHoldSeconds`, so a
+    /// mute noticed one poll late is still inside the holding buffer.
+    static let micPoll: Duration = .milliseconds(500)
+
+    /// How often the notes loop looks at the transcript. The policy decides whether to write.
+    static let notesTick: Duration = .seconds(10)
+    /// How long the "call ended" countdown runs before the recording stops by itself.
+    static let endCountdownSeconds = 15
+
+    public init(settings: Settings, engine: SpeechEngine, store: MeetingStore = MeetingStore()) {
+        self.settings = settings
+        self.engine = engine
+        self.store = store
+    }
+
+    // MARK: Lifecycle
+
+    /// Load saved meetings and, if the user allows it, start watching for calls.
+    public func bootstrap() {
+        store.load()
+        applyDetectionSetting()
+    }
+
+    /// Called when the detection switch or the ignored-apps list changes.
+    public func applyDetectionSetting() {
+        guard settings.meetingDetection else {
+            detector?.stop()
+            detector = nil
+            return
+        }
+        if detector == nil {
+            detector = MeetingDetector(disabled: settings.meetingIgnoredApps) { [weak self] event in
+                self?.handle(event)
+            }
+            detector?.start()
+        } else {
+            detector?.setDisabled(settings.meetingIgnoredApps)
+        }
+    }
+
+    public func shutdown() {
+        detector?.stop()
+        if isRecording {
+            // Quitting mid-meeting keeps what was heard: the record is saved as it stands. The
+            // analyzers are not drained — there is no time — so the last few seconds may be lost.
+            live?.record.endedAt = Date()
+            if let record = live?.record { try? store.save(record) }
+        }
+        try? store.flush()
+    }
+
+    // MARK: Detection
+
+    private func handle(_ event: MeetingDetectionEvent) {
+        switch event {
+        case .offer(let app):
+            guard !isRecording else { return }
+            windows.showOffer(
+                app: app,
+                onRecord: { [weak self] in
+                    self?.windows.hideOffer()
+                    self?.start(app: app)
+                },
+                onNotNow: { [weak self] in
+                    self?.windows.hideOffer()
+                    self?.detector?.userDismissed(app)
+                },
+                onNeverForApp: { [weak self] in
+                    guard let self else { return }
+                    self.windows.hideOffer()
+                    self.settings.meetingIgnoredApps.insert(app)
+                    self.applyDetectionSetting()
+                }
+            )
+        case .withdrawOffer:
+            windows.hideOffer()
+        case .ended(let app):
+            guard live?.phase.isLive == true, live?.record.app == app else { return }
+            beginEndCountdown(app: app)
+        }
+    }
+
+    private func beginEndCountdown(app: MeetingApp) {
+        endCountdown?.cancel()
+        endCountdown = Task { [weak self] in
+            for left in stride(from: Self.endCountdownSeconds, through: 1, by: -1) {
+                guard let self, !Task.isCancelled else { return }
+                self.windows.showEnded(
+                    app: app, secondsLeft: left,
+                    onKeepRecording: { [weak self] in
+                        self?.endCountdown?.cancel()
+                        self?.windows.hideEnded()
+                    },
+                    onStopNow: { [weak self] in
+                        self?.endCountdown?.cancel()
+                        self?.windows.hideEnded()
+                        self?.stop()
+                    }
+                )
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.windows.hideEnded()
+            self.stop()
+        }
+    }
+
+    // MARK: Start
+
+    /// ⌃⌥M and the menu item: start a meeting with no particular app (all system audio), or stop
+    /// the one running.
+    public func toggleFromShortcut() {
+        if isRecording { stop() } else { start(app: .other) }
+    }
+
+    /// Start recording a meeting. Opens the board straight away; the board shows `.starting` while
+    /// the language model and the taps come up.
+    public func start(app: MeetingApp) {
+        guard !isRecording else {
+            windows.showBoard()
+            return
+        }
+        endCountdown?.cancel()
+        accurateTask?.cancel()
+
+        let startedAt = Date()
+        let record = MeetingRecord(
+            title: Self.defaultTitle(app: app, at: startedAt),
+            app: app,
+            startedAt: startedAt,
+            localeIdentifier: settings.meetingLocaleIdentifier
+        )
+        let state = MeetingLiveState(record: record)
+        live = state
+        windows.attachBoard(state: state, actions: boardActions())
+        windows.showBoard()
+        detector?.recordingStarted(app)
+
+        Task { await self.begin(state) }
+    }
+
+    private func begin(_ state: MeetingLiveState) async {
+        let folder: URL
+        do {
+            folder = try store.createFolder(for: state.record)
+        } catch {
+            fail(state, "Could not create the meeting's folder: \(error.localizedDescription)")
+            return
+        }
+        mutedInEdict = false
+        recordMeWhenUnsure = false
+        // Read before the microphone opens, so a user who joins already muted is never recorded.
+        let initial = await micStatus(for: state.record.app)
+        state.micStatus = initial
+        let recorder = MeetingRecorder(
+            engine: engine,
+            localeIdentifier: state.record.localeIdentifier,
+            callSource: Self.callSource(for: state.record.app),
+            folder: folder,
+            startedAt: state.record.startedAt,
+            recordMeAtStart: initial.isRecording,
+            onEvent: { [weak self] event in
+                Task { @MainActor [weak self] in self?.apply(event) }
+            }
+        )
+        self.recorder = recorder
+        do {
+            let files = try await recorder.start()
+            guard live === state else { return }
+            state.record.audioFiles = files
+            state.phase = .recording
+            store.saveSoon(state.record)
+            startNotesLoop()
+            startMicLoop()
+            Log.engine.notice("meeting started: \(state.record.app.rawValue, privacy: .public), tracks \(files.count, privacy: .public)")
+        } catch {
+            self.recorder = nil
+            fail(state, error.localizedDescription)
+        }
+    }
+
+    /// The process tap's source for an app: its own processes where Edict knows them, the browser's
+    /// helpers for a browser meeting, and everything for a meeting started by hand.
+    static func callSource(for app: MeetingApp) -> CallAudioTap.Source {
+        switch app {
+        case .zoom, .teams, .webex, .whatsapp: .processes(bundleIDPrefixes: app.bundleIDPrefixes)
+        case .browser: .processes(bundleIDPrefixes: MeetingApp.browserBundleIDPrefixes)
+        case .other: .allSystemAudio
+        }
+    }
+
+    static func defaultTitle(app: MeetingApp, at date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM HH:mm"
+        return "\(app == .other ? "Meeting" : app.displayName) — \(formatter.string(from: date))"
+    }
+
+    private func fail(_ state: MeetingLiveState, _ sentence: String) {
+        state.phase = .failed(sentence)
+        state.record.endedAt = Date()
+        detector?.recordingStopped()
+        // A meeting that never heard a word is not worth a folder in the list.
+        if state.record.lines.isEmpty {
+            try? store.delete(state.record.id)
+        } else {
+            try? store.save(state.record)
+        }
+        Log.engine.error("meeting failed to start or run")
+    }
+
+    // MARK: Track events
+
+    private func apply(_ event: MeetingTrackEvent) {
+        guard let state = live, state.phase.isLive || state.phase == .starting || state.phase == .finishing else { return }
+        switch event {
+        case .line(let line):
+            MeetingLine.insert(line, into: &state.record.lines)
+            state.volatile[line.speaker] = ""
+            store.saveSoon(state.record)
+        case .volatile(let speaker, let text):
+            state.volatile[speaker] = text
+        case .live(let speaker, let on):
+            state.trackLive[speaker] = on
+        case .problem(let speaker, let sentence):
+            state.trackProblem[speaker] = sentence
+        }
+    }
+
+    // MARK: Following the call's mute
+
+    /// The user's microphone status for `app` now. The reads run off the main actor: the process
+    /// list costs ~15 ms and the Accessibility read up to the search budget.
+    private func micStatus(for app: MeetingApp) async -> MeetingMicStatus {
+        let call: CallMicState = await Task.detached(priority: .userInitiated) {
+            CallMuteReader.state(for: app, processes: MeetingDetector.audioProcesses())
+        }.value
+        return MeetingMicPolicy.status(
+            app: app == .other ? nil : app.displayName,
+            call: call,
+            mutedInEdict: mutedInEdict,
+            recordWhenUnsure: recordMeWhenUnsure
+        )
+    }
+
+    private func startMicLoop() {
+        micTask?.cancel()
+        micTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.micPoll)
+                guard let self else { return }
+                await self.refreshMic()
+            }
+        }
+    }
+
+    /// Read the mute state and make the recorder and the board agree with it.
+    private func refreshMic() async {
+        guard let state = live, state.phase == .recording, let recorder else { return }
+        let status = await micStatus(for: state.record.app)
+        guard live === state else { return }
+        apply(status, to: state, recorder: recorder)
+    }
+
+    private func apply(_ status: MeetingMicStatus, to state: MeetingLiveState, recorder: MeetingRecorder) {
+        let changed = status.isRecording != state.micStatus.isRecording
+        state.micStatus = status
+        if changed {
+            Task { await recorder.setRecordingMe(status.isRecording) }
+            Log.engine.info("meeting: recording the user \(status.isRecording ? "on" : "off", privacy: .public)")
+        }
+    }
+
+    private func toggleMuteMe() {
+        guard let state = live, state.phase.isLive, let recorder else { return }
+        mutedInEdict.toggle()
+        // Immediately, not on the next poll: a key pressed to stop recording must stop it now.
+        apply(MeetingMicPolicy.status(
+            app: state.record.app == .other ? nil : state.record.app.displayName,
+            call: mutedInEdict ? .unknown : .live,
+            mutedInEdict: mutedInEdict,
+            recordWhenUnsure: true
+        ), to: state, recorder: recorder)
+        Task { await refreshMic() }
+    }
+
+    private func recordMeAnyway() {
+        recordMeWhenUnsure = true
+        Task { await refreshMic() }
+    }
+
+    // MARK: Notes
+
+    private func startNotesLoop() {
+        notesTask?.cancel()
+        notesTask = Task { [weak self] in
+            guard await self?.notesAvailable() == true else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.notesTick)
+                guard let self else { return }
+                await self.notesStep(force: false)
+            }
+        }
+    }
+
+    /// `.localeUnsupported` still runs: Indonesian measures well although Apple does not list it
+    /// (RECON, FoundationModels). Only a model that cannot run at all stops the notes.
+    private func notesAvailable() async -> Bool {
+        guard let state = live else { return false }
+        if case .unavailable(let sentence) = await writer.availability(localeIdentifier: state.record.localeIdentifier) {
+            state.notesStatus = .unavailable(sentence)
+            return false
+        }
+        state.notesStatus = .waiting(nextAt: policy.nextDue(lastCardAt: nil, meetingStartedAt: state.record.startedAt))
+        return true
+    }
+
+    /// One look at the transcript: write a card and update the summary if the policy says so.
+    /// - Returns: true when a card was written.
+    @discardableResult
+    private func notesStep(force: Bool) async -> Bool {
+        guard let state = live, !notesInFlight else { return false }
+        if case .unavailable = state.notesStatus { return false }
+        guard state.phase == .recording || state.phase == .finishing else { return false }
+        let force = force || forceNotes
+        let covered = state.record.cards.last?.to ?? 0
+        guard let batch = policy.batch(
+            lines: state.record.lines,
+            coveredThrough: covered,
+            lastCardAt: state.record.cards.last?.createdAt,
+            meetingStartedAt: state.record.startedAt,
+            now: Date(),
+            force: force
+        ), !batch.isEmpty else { return false }
+
+        forceNotes = false
+        notesInFlight = true
+        defer { notesInFlight = false }
+        state.notesStatus = .writing
+        let locale = state.record.localeIdentifier
+        do {
+            var card = try await writer.card(
+                for: batch, earlier: state.record.cards, title: state.record.title, localeIdentifier: locale
+            )
+            // The card always covers its whole batch, empty or not, so small talk is not re-sent.
+            card.from = batch.first?.start ?? covered
+            card.to = batch.last?.end ?? covered
+            guard live === state else { return false }
+            state.record.cards.append(card)
+            store.saveSoon(state.record)
+            if !card.isEmpty {
+                let summary = try await writer.updatedSummary(
+                    previous: state.record.summary, adding: card, localeIdentifier: locale
+                )
+                guard live === state else { return true }
+                state.record.summary = summary
+                state.record.summaryUpdatedAt = Date()
+                store.saveSoon(state.record)
+            }
+            state.notesStatus = .waiting(nextAt: policy.nextDue(lastCardAt: card.createdAt, meetingStartedAt: state.record.startedAt))
+            Log.engine.info("meeting card: \(card.points.count + card.decisions.count + card.actions.count, privacy: .public) items from \(batch.count, privacy: .public) lines")
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            state.notesStatus = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    // MARK: Board actions
+
+    private func boardActions() -> MeetingBoardActions {
+        MeetingBoardActions(
+            stop: { [weak self] in self?.stop() },
+            pauseOrResume: { [weak self] in self?.pauseOrResume() },
+            notesNow: { [weak self] in
+                guard let self else { return }
+                self.forceNotes = true
+                Task { await self.notesStep(force: true) }
+            },
+            rename: { [weak self] title in
+                guard let self, let state = self.live else { return }
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                state.record.title = trimmed
+                self.store.saveSoon(state.record)
+            },
+            revealFolder: { [weak self] in
+                guard let self, let state = self.live else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([self.store.folder(for: state.record.id)])
+            },
+            copyMarkdown: { [weak self] in
+                guard let state = self?.live else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(MeetingStore.markdown(state.record), forType: .string)
+            },
+            toggleMuteMe: { [weak self] in self?.toggleMuteMe() },
+            recordMeAnyway: { [weak self] in self?.recordMeAnyway() }
+        )
+    }
+
+    public func pauseOrResume() {
+        guard let state = live, let recorder else { return }
+        switch state.phase {
+        case .recording:
+            state.phase = .paused
+            Task { await recorder.pause() }
+        case .paused:
+            state.phase = .recording
+            Task { await recorder.resume() }
+        default:
+            break
+        }
+    }
+
+    /// Open the board of a saved meeting (read-only: it is not live).
+    public func open(_ record: MeetingRecord) {
+        if let live, live.record.id == record.id {
+            windows.showBoard()
+            return
+        }
+        guard !isRecording else {
+            windows.showBoard()
+            return
+        }
+        let state = MeetingLiveState(record: record, phase: .finished)
+        live = state
+        windows.attachBoard(state: state, actions: boardActions())
+        windows.showBoard()
+    }
+
+    public func showBoard() { windows.showBoard() }
+
+    public func delete(_ record: MeetingRecord) {
+        if live?.record.id == record.id {
+            guard !isRecording else { return }
+            live = nil
+            windows.closeBoard()
+        }
+        try? store.delete(record.id)
+    }
+
+    // MARK: Stop
+
+    public func stop() {
+        guard let state = live, state.phase.isLive || state.phase == .starting else { return }
+        endCountdown?.cancel()
+        windows.hideEnded()
+        notesTask?.cancel()
+        notesTask = nil
+        micTask?.cancel()
+        micTask = nil
+        state.phase = .finishing
+        detector?.recordingStopped()
+        Task { await finish(state) }
+    }
+
+    private func finish(_ state: MeetingLiveState) async {
+        if let recorder {
+            await recorder.stop()
+        }
+        recorder = nil
+        state.record.endedAt = Date()
+        state.volatile = [:]
+
+        // The last stretch gets its card, and the summary its last update, before the meeting is
+        // called finished — this is the recap the user is most likely to read out. A card already
+        // being written when Stop was pressed is waited for, or this step would be skipped.
+        while notesInFlight { try? await Task.sleep(for: .milliseconds(200)) }
+        while await notesStep(force: true) {}
+
+        state.phase = .finished
+        if case .writing = state.notesStatus { state.notesStatus = .idle }
+        if case .waiting = state.notesStatus { state.notesStatus = .idle }
+        do {
+            try store.save(state.record)
+        } catch {
+            Log.data.error("meeting save failed")
+        }
+        Log.engine.notice("meeting finished: \(state.record.lines.count, privacy: .public) lines, \(state.record.cards.count, privacy: .public) cards")
+        runAccuratePass(state)
+    }
+
+    // MARK: After the call
+
+    /// Hand the recording to `transcribe-meeting` for the accurate, speaker-labelled transcript.
+    /// Slow on purpose (about 1.5 minutes per 5 of audio), so it runs in the background and its
+    /// result lands in the meeting's folder.
+    private func runAccuratePass(_ state: MeetingLiveState) {
+        guard settings.meetingAccuratePass, let tool = MeetingTool.locate() else { return }
+        let folder = store.folder(for: state.record.id)
+        let tracks = state.record.audioFiles.values.sorted().map { folder.appendingPathComponent($0) }
+        guard !tracks.isEmpty else { return }
+        let language = MeetingTool.languageCode(forLocale: state.record.localeIdentifier)
+        state.record.accuratePass = .running
+        store.saveSoon(state.record)
+        let id = state.record.id
+        accurateTask = Task { [weak self] in
+            let mixed = folder.appendingPathComponent("mixed.m4a")
+            let outcome: MeetingAccuratePass
+            do {
+                try await MeetingRecorder.mixdown(tracks, to: mixed)
+                let transcript = try await tool.run(audio: mixed, language: language)
+                let file = "accurate-transcript.md"
+                try Data(Self.markdown(transcript).utf8).write(to: folder.appendingPathComponent(file), options: .atomic)
+                outcome = .done(file: file)
+            } catch is CancellationError {
+                outcome = .failed(reason: "Stopped before it finished.")
+            } catch {
+                outcome = .failed(reason: error.localizedDescription)
+            }
+            guard let self else { return }
+            if let state = self.live, state.record.id == id {
+                state.record.accuratePass = outcome
+                try? self.store.save(state.record)
+            } else if var saved = self.store.meetings.first(where: { $0.id == id }) {
+                saved.accuratePass = outcome
+                try? self.store.save(saved)
+            }
+        }
+    }
+
+    /// The tool's transcript as a readable file: one line per turn, with the speaker letter.
+    static func markdown(_ transcript: MeetingTranscript) -> String {
+        var out = "# Accurate transcript\n\nSpeakers are letters from the speaker model, not names.\n\n"
+        for line in transcript.lines {
+            let stamp = String(format: "%02d:%02d", Int(line.start) / 60, Int(line.start) % 60)
+            let speaker = line.speaker.map { "\($0): " } ?? ""
+            out += "[\(stamp)] \(speaker)\(line.text)\n\n"
+        }
+        return out
+    }
+}
+
+// MARK: - Windows
+
+/// The board window and the two small floating panels.
+///
+/// AppKit rather than SwiftUI scenes: the controller has to open these from a hot key, a detection
+/// callback and a menu, none of which has an `openWindow` environment value to hand.
+@MainActor
+final class MeetingWindows {
+
+    private var board: NSWindow?
+    private var offer: NSPanel?
+    private var ended: NSPanel?
+
+    func attachBoard(state: MeetingLiveState, actions: MeetingBoardActions) {
+        let root = MeetingBoardView(state: state, actions: actions)
+        if let board {
+            board.contentView = NSHostingView(rootView: root)
+            return
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Meeting"
+        window.isReleasedWhenClosed = false
+        window.contentMinSize = NSSize(width: 900, height: 600)
+        window.contentView = NSHostingView(rootView: root)
+        window.setFrameAutosaveName("edict.meeting-board")
+        window.center()
+        board = window
+    }
+
+    func showBoard() {
+        NSApp.activate(ignoringOtherApps: true)
+        board?.makeKeyAndOrderFront(nil)
+    }
+
+    func closeBoard() { board?.close() }
+
+    func showOffer(app: MeetingApp, onRecord: @escaping () -> Void, onNotNow: @escaping () -> Void,
+                   onNeverForApp: @escaping () -> Void) {
+        let view = MeetingOfferView(app: app, onRecord: onRecord, onNotNow: onNotNow, onNeverForApp: onNeverForApp)
+        offer = present(view, replacing: offer, label: "Record this meeting?")
+    }
+
+    func hideOffer() {
+        offer?.orderOut(nil)
+    }
+
+    func showEnded(app: MeetingApp, secondsLeft: Int, onKeepRecording: @escaping () -> Void,
+                   onStopNow: @escaping () -> Void) {
+        let view = MeetingEndedView(app: app, secondsLeft: secondsLeft, onKeepRecording: onKeepRecording, onStopNow: onStopNow)
+        ended = present(view, replacing: ended, label: "Meeting ended")
+    }
+
+    func hideEnded() {
+        ended?.orderOut(nil)
+    }
+
+    /// A floating, non-activating panel in the top-right corner of the main screen: it must never take
+    /// focus from the call the user is in.
+    private func present<V: View>(_ view: V, replacing existing: NSPanel?, label: String) -> NSPanel {
+        let host = NSHostingView(rootView: view)
+        let size = host.fittingSize
+        let panel = existing ?? {
+            let panel = MeetingPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.hidesOnDeactivate = false
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.isReleasedWhenClosed = false
+            panel.setAccessibilityLabel(label)
+            panel.setAccessibilitySubrole(.systemFloatingWindow)
+            return panel
+        }()
+        panel.contentView = host
+        panel.setContentSize(size)
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - size.width - 16, y: frame.maxY - 16))
+        }
+        panel.orderFrontRegardless()
+        return panel
+    }
+}
+
+/// Clickable but never key: a click on RECORD must not pull focus out of the call.
+final class MeetingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}

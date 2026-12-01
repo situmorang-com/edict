@@ -230,6 +230,23 @@ struct EdictCommands: Commands {
             }
         }
 
+        // The global ⌃⌥M chord is shown in Settings, not bound here: a menu key equivalent would
+        // only fire while Edict is in front, and a meeting is recorded from inside another app.
+        CommandMenu("Meeting") {
+            Button(model.meetings.isRecording ? "Stop Meeting Recording" : "Record Meeting") {
+                model.meetings.toggleFromShortcut()
+            }
+            Button("Show Meeting Board") {
+                model.meetings.showBoard()
+            }
+            .disabled(model.meetings.live == nil)
+            Button("Meetings") {
+                model.pane = .meetings
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            }
+        }
+
         CommandGroup(after: .windowList) {
             Divider()
             Button("Edict Window") {

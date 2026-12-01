@@ -416,6 +416,9 @@ public final class AppModel {
 
     @ObservationIgnored public let controller: DictationController
 
+    /// Meeting recording: detection, the recording, the board and saved meetings.
+    public let meetings: MeetingController
+
     /// The batch queue behind file transcription. `@ObservationIgnored` because it is a `let` that
     /// never changes and is itself `@Observable` — views bind to *its* properties directly, so
     /// routing them through this object would only add a second invalidation source.
@@ -511,6 +514,7 @@ public final class AppModel {
             refiner: refinement.refiner
         )
         self.controller = controller
+        self.meetings = MeetingController(settings: settings, engine: controller.speechEngine)
         self.importQueue = ImportQueue(environment: controller.importEnvironment())
         // Two-phase on purpose: `self` is only usable once every stored property has a value, and
         // the controller must not hold a strong reference back (it would be a permanent cycle
@@ -639,6 +643,7 @@ public final class AppModel {
         loginItem.refresh()
         await refreshLearnedPolicies()
         await controller.bootstrap()
+        meetings.bootstrap()
         storesLoaded = true
         if !importsAwaitingLoad.isEmpty {
             let held = importsAwaitingLoad
@@ -667,6 +672,7 @@ public final class AppModel {
         stopTickers()
         show(notice: nil)
         controller.shutdown()
+        meetings.shutdown()
         // A Whisper import runs as a separate process for minutes; without this it outlives Edict.
         MeetingTool.stopAllRuns()
         history.flushPendingSave()

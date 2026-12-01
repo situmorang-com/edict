@@ -383,6 +383,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>NSSupportsSuddenTermination</key>   <false/>
 	<key>NSMicrophoneUsageDescription</key>  <string>$APP_NAME records from the microphone so it can transcribe your speech on-device.</string>
 	<key>NSSpeechRecognitionUsageDescription</key><string>$APP_NAME transcribes your dictation on-device.</string>
+	<!-- Meeting recording captures the call app's own sound with a Core Audio process tap, which
+	     asks for "System Audio Recording Only" rather than Screen Recording. -->
+	<key>NSAudioCaptureUsageDescription</key><string>$APP_NAME records the other people on a call you choose to record, so it can transcribe the meeting on-device.</string>
 	<!-- File transcription, declared so a recording can be handed to Edict from the Finder or
 	     from \`open -a Edict <file>\`. LSHandlerRank is Alternate, never Owner or Default: Edict
 	     must show up in "Open With" without displacing QuickTime Player as the app that opens a

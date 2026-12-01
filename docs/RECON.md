@@ -1290,3 +1290,120 @@ Engine traps found while writing these tests:
 - The ⌃⌥L chord was never pressed, and a redo has not replaced text in another app.
 - Neither feature has heard a real voice or a real microphone.
 
+## Meeting recording (2026-11-30)
+
+Built for recording online calls: the user's microphone and the call app's sound as two tracks,
+each transcribed live, with pointers and a running summary written on-device. Everything below
+was measured with synthetic speech or by reading system state; **no real call has been recorded.**
+
+### Who is using audio, per process
+
+`kAudioHardwarePropertyProcessObjectList` on the system object, then per process
+`kAudioProcessPropertyPID`, `…BundleID`, `…IsRunningInput`, `…IsRunningOutput`, needs **no
+permission**. On this Mac it listed 46 process objects; a read takes 48–65 ms the first time in a
+process and ~18 ms after, ~11 ms when `kAudioProcessPropertyIsRunning` is checked first to skip idle
+objects (that property agreed with "input or output running" on 46 of 46, measured once). Detection
+polls this every 2 s.
+
+At the moment of one probe, WhatsApp showed input **and** output running. Whether a call was in
+progress is unknown, so the rule that WhatsApp must hold both for 10 s (to ignore voice notes) is
+backed by a guess that it does not keep both open between calls; a stream held over 2 hours is
+treated as stuck. Check this against a real WhatsApp idle period.
+
+### Two meeting tracks plus a dictation, at once
+
+M5 Pro, macOS 27.3, `say` voices Samantha (en-US) and Damayanti (id-ID) at 175 wpm, fed at 4x
+realtime through `MeetingTrack` and `SpeechEngine`:
+
+| | en-US (`SpeechTranscriber`) | id-ID (`DictationTranscriber`) |
+|---|---|---|
+| word error: me / others / dictation | 10.8 % / 7.6 % / 0 % | 5.9 % / 7.5 % / 3.8 % |
+| dictation latency while both tracks ran | 0.045 s | 0.025 s |
+| finalising both tracks | 0.15 s | 0.22 s |
+
+One analyzer over ~10 minutes, fed at 10x: en-US 603 s gave 118 lines (10–15 a minute), word error
+6.7 % in the first two minutes and 7.7 % in the last two, mean lag 3.0 s; id-ID 607 s gave 38 lines
+(3–5 a minute, one per 15–20 s of speech), 5.0 % → 3.8 %, lag 2.3 s. Finalising took 0.05 s. Edict's
+process stayed at 12–16 MB; the `localspeechrecognition` service sat at 66–406 MB. At realtime pace a
+line appears 1.45 s (en-US, max 2.9 s) and 2.0 s (id-ID) after its last word.
+
+Traps: a final result's range can start inside pause silence, so line times come from the words'
+own time ranges (snapped 0.3 s to a resume point); pacing a test with a continuous clock dumps the
+whole stream at once after the Mac sleeps — use `SuspendingClock`.
+
+### Pointers and the running summary, on-device
+
+`MeetingNotesWriter`, greedy, a fresh session per call, `EDICT_MODEL_TESTS=1` on synthetic English and
+Indonesian meetings: a card took 0.7–3.4 s, a summary update 1.3–2.4 s (the slow end with other
+builds running); cancellation released the caller in 0.20 s. Small talk gave an empty card in both
+languages. Checks that fired on every run: an owner "You"/"Saya" removed; the model copying "already
+noted" items back out (3 dropped); re-sending a covered stretch (6 of 6 dropped). Two prompt findings:
+the card schema puts a small-talk flag, then decisions, actions, points — with points first the model
+copied the opening greetings and never reached the decision; and "past tense" in the summary
+instruction turned to-dos into finished events ("The revised quote was sent"), so it was removed.
+Still weak: a name said in the meeting is sometimes avoided ("a specific person"), summaries can
+repeat a figure, an action is sometimes dropped.
+
+### Not verified
+
+- The process tap has never run: whether a denied "System Audio Recording Only" permission fails the
+  tap or records silence, and whether the codes mapped to "not permitted" are the right ones.
+- The meeting microphone has never run, nor two `AVAudioEngine`s on one input (dictation during a
+  meeting).
+- Detection against a real Zoom, Teams, Webex, WhatsApp or browser call; the Accessibility reads of a
+  browser tab address and Zoom window titles. Chromium browsers are asked for their page tree with
+  `AXManualAccessibility` while they use the microphone, and a Meet tab is also recognised by its
+  "Meet – abc-defg-hij" window title; neither has been seen to work.
+- Echo: on speakers the microphone track hears the others too. Voice processing exists as an
+  option in `MeetingRecorder` and is off; unmeasured.
+- An import in another language during a meeting could release the meeting's locale reservation
+  (`SpeechEngine` keeps a budget); pinning it is not done.
+
+### Not recording the user while they are muted in the call
+
+Edict hears the microphone through its own audio engine, so muting in Zoom does nothing to Edict's
+copy. The meeting's microphone track therefore follows the call app's mute state, read every 0.5 s:
+
+1. **The app is not taking microphone input at all** (Core Audio's per-process list) → muted.
+2. Otherwise **its mute control's label** through Accessibility — "Unmute…" / "Turn on microphone"
+   / "Bunyikan" on screen means muted (`CallMuteLabel`, unit-tested on 34 labels). The control is
+   found by a bounded search (2,500 elements, 0.15 s) of the app's windows, and Zoom's Meeting menu,
+   then re-read directly on later polls.
+3. **Unreadable → not recorded**, with a sentence on the board and a RECORD ME key for that meeting.
+   The board's MUTE ME key overrides everything.
+
+Because the state arrives up to a poll late, the microphone's audio waits in a 1.0 s holding buffer
+(`MicHoldingBuffer`) before it reaches the transcriber or `me.m4a`; closing the gate discards what is
+held. Cost: the user's own lines appear about a second later than the others'. A muted stretch is
+silence in `me.m4a`.
+
+**Not verified:** none of the apps' controls has been read in a real call. The labels are the
+documented and commonly seen ones, not ones read off this Mac; an app whose control carries another
+label (or none) lands in "unsure", which records nothing of the user until RECORD ME.
+
+
+### Call audio at half speed (2026-12-01)
+
+A real 9 min 14 s Teams meeting produced an `others.m4a` of 18 min 28 s — exactly twice as long —
+and the other people's lines came out garbled. Measured with
+`CallTapRateProbeTests` (`EDICT_CALL_TAP_TESTS=1`): `kAudioTapPropertyFormat` reported **48 kHz**, while
+the aggregate device the tap runs in — clocked by the default output, the MacBook Pro speakers — ran
+at **96 kHz**. The IOProc delivers frames at the aggregate's rate, and they were labelled with the
+tap's, so every second of call audio was stored and transcribed as two.
+
+- **Fix:** buffers carry the aggregate's `kAudioDevicePropertyNominalSampleRate` in the tap's
+  layout (`CallAudioTap.deliveredFormat`).
+- **Backstop:** `CallAudioTap.RateWatch` counts frames per second of host time over 2 s windows; a
+  rate more than 10 % from the label is snapped to the nearest standard rate and used from then on,
+  logged at `error`. This also follows an output device changing rate mid-call.
+- The `call tap started` line is now `notice`, so the rate survives in the system log; at `info` it
+  was not kept, which is why the meeting's own log could not show it.
+- The test process delivered **no buffers** (it lacks System Audio Recording), so the delivered rate
+  itself was not measured here — only the two properties that disagree. The fix has not yet been
+  through a real call.
+
+Two smaller faults from the same meeting: a late-finalized line of the user's (07:26) was appended
+after a line from 08:31 — lines are now inserted by start time (`MeetingLine.insert`); and `me.m4a`
+was 7 min 32 s because a track that ends muted was never padded — tracks are now padded to the
+meeting's end at stop. The meeting's call audio was recovered at the right speed with
+`asetrate=32000,aresample=16000` (553.98 s).
