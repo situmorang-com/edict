@@ -323,11 +323,17 @@ public final class MeetingStore {
             }
         }
 
-        let lines = record.lines.sorted { $0.start < $1.start }
+        // The after-call transcript when there is one: it has the voices apart, and their names.
+        let lines = record.bestLines.sorted { $0.start < $1.start }
         if !lines.isEmpty {
             out += "\n## Transcript\n\n"
+            if record.accurateLines != nil, lines.contains(where: { $0.note != nil }) {
+                out += "Lines marked *(check)* are ones the two readers disagreed on.\n\n"
+            }
             for line in lines {
-                out += "[\(MeetingClock.string(line.start))] \(line.speaker.label): \(line.text.trimmingCharacters(in: .whitespacesAndNewlines))\n"
+                let label = MeetingVoices.label(for: line, names: record.speakerNames)
+                out += "[\(MeetingClock.string(line.start))] \(label): \(line.text.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    + (line.note == nil ? "" : " *(check)*") + "\n"
             }
         }
         return out

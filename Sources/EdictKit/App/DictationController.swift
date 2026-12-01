@@ -1295,7 +1295,7 @@ public final class DictationController {
         // key-down, so this is a pure function of two immutable values — the one piece of per-
         // utterance CPU work that is worth moving off the actor that is also drawing the HUD.
         let corrector = unit.corrector
-        let correctedSpeech: CorrectionResult
+        var correctedSpeech: CorrectionResult
         if corrector.isEmpty || raw.isEmpty {
             correctedSpeech = CorrectionResult(text: raw, hits: [])
         } else {
@@ -1303,6 +1303,9 @@ public final class DictationController {
                 corrector.apply(to: raw)
             }.value
         }
+        // The spoken marks the engine does not handle itself: the "literal" escape and the quote
+        // commands it leaves as words. After the corrector, so a rule still sees what was heard.
+        correctedSpeech.text = spokenMarks(for: localeIdentifier).apply(correctedSpeech.text).text
 
         // The refine popup is listening for a spoken command: this utterance is the instruction, not
         // dictation. It goes to the popup as text — never typed, never filed, never edit-watched.
@@ -1964,9 +1967,29 @@ public final class DictationController {
         let corrector = settings.correctionsEnabled
             ? dictionary.corrector(includeTermCaseNormalisation: settings.termCaseNormalisation)
             : Corrector(rules: [])
-        let corrected = corrector.isEmpty
+        var corrected = corrector.isEmpty
             ? CorrectionResult(text: raw, hits: [])
             : corrector.apply(to: raw)
+        var segments = Self.correct(result.segments, with: corrector)
+        if settings.removeFillers {
+            // After the corrector, so its hits still describe `rawText`, which keeps every sound
+            // the engine wrote. Each segment in its own language, because a dual-pass import mixes
+            // them and "um" is only a filler in one.
+            let fallback = result.localeIdentifiers.first ?? result.localeIdentifier
+            let whole = FillerFilter.strip(corrected.text, localeIdentifier: fallback)
+            // A file that was nothing but hesitation keeps its text: an empty transcript would look
+            // like a failed import.
+            if !whole.text.isEmpty { corrected.text = whole.text }
+            segments = segments.compactMap { segment in
+                var copy = segment
+                copy.text = FillerFilter.strip(segment.text, localeIdentifier: segment.locale ?? fallback).text
+                return copy.text.isEmpty ? nil : copy
+            }
+            if segments.isEmpty { segments = Self.correct(result.segments, with: corrector) }
+            if whole.removed > 0 {
+                Log.data.info("import: \(whole.removed, privacy: .public) fillers left out")
+            }
+        }
 
         // A dual-pass transcript is attributed to the language that won the most recognised audio,
         // with the full list beside it — see `Transcript.localeIdentifiers` for why the single field
@@ -2007,7 +2030,7 @@ public final class DictationController {
             droppedBuffers: result.stats.dropped,
             lowConfidenceWords: Array(result.outcome.lowConfidenceWords.prefix(Self.maxImportSuggestions)),
             source: .imported(filename: result.info.filename),
-            segments: Self.correct(result.segments, with: corrector),
+            segments: segments,
             quality: result.quality
         )
 
@@ -2045,6 +2068,15 @@ public final class DictationController {
             copy.text = corrector.apply(to: segment.text).text
             return copy
         }
+    }
+
+    /// The spoken-marks pass for a dictation in `localeIdentifier`, from the two switches.
+    private func spokenMarks(for localeIdentifier: String) -> SpokenMarks {
+        SpokenMarks(
+            localeIdentifier: localeIdentifier,
+            literalEscape: settings.literalEscape,
+            extraMarks: settings.extraSpokenMarks
+        )
     }
 
     // MARK: - Global shortcuts
@@ -2265,9 +2297,10 @@ public final class DictationController {
             return
         }
 
-        let corrected = last.corrector.isEmpty
+        var corrected = last.corrector.isEmpty
             ? CorrectionResult(text: raw, hits: [])
             : last.corrector.apply(to: raw)
+        corrected.text = spokenMarks(for: identifier).apply(corrected.text).text
         let typed = TextInjector.normalise(
             CaretFit.reapply(last.fit, to: corrected.text), for: last.target.bundleID)
 

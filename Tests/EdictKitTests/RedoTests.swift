@@ -366,7 +366,7 @@ struct NewSettingsSheetTests {
         )
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let sheets = DualLocaleFixtures.renderSheets().filter { $0.id.hasPrefix("settings-new") }
-        #expect(sheets.count == 3)
+        #expect(sheets.count == 6)
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             guard let nsAppearance = NSAppearance(named: appearance) else { continue }
             for sheet in sheets {

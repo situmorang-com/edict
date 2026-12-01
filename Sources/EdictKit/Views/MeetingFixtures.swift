@@ -94,6 +94,28 @@ public enum MeetingFixtures {
         return state
     }
 
+    /// Finished, with the after-call transcript in: three voices, one named, one line to check.
+    public static func finishedWithVoices(now: Date = Date()) -> MeetingLiveState {
+        let state = finished(now: now)
+        let voices = ["A", "B", "C"]
+        var others = 0
+        state.record.accurateLines = englishLines.prefix(9).enumerated().map { index, line in
+            var copy = line
+            if line.speaker == .me {
+                copy.voice = "B"
+            } else {
+                copy.voice = voices[others.isMultiple(of: 2) ? 0 : 2]
+                others += 1
+            }
+            if index == 3 { copy.note = "models disagree — \"the fifteenth of January\"" }
+            return copy
+        }
+        state.record.speakerNames = ["A": "Budi Santoso"]
+        state.record.audioFiles = [.me: "me.m4a", .others: "others.m4a"]
+        state.record.accuratePass = .done(file: "accurate-transcript.md")
+        return state
+    }
+
     // MARK: Live, Indonesian
 
     public static func liveIndonesian(now: Date = Date()) -> MeetingLiveState {
@@ -164,12 +186,13 @@ public enum MeetingFixtures {
             )
         }
 
-        func boardView(_ state: MeetingLiveState, readingOut: Bool = false) -> some View {
+        func boardView(_ state: MeetingLiveState, readingOut: Bool = false, namingVoices: Bool = false) -> some View {
             MeetingBoardView(
                 state: state,
                 actions: MeetingBoardActions(),
                 unbounded: true,
                 readingOut: readingOut,
+                namingVoices: namingVoices,
                 now: now
             )
         }
@@ -181,6 +204,8 @@ public enum MeetingFixtures {
             sheet("meeting-board-indonesian", board, boardView(liveIndonesian(now: now))),
             sheet("meeting-board-empty", board, boardView(justStarted(now: now))),
             sheet("meeting-board-finished", board, boardView(finished(now: now))),
+            sheet("meeting-board-voices", board, boardView(finishedWithVoices(now: now))),
+            sheet("meeting-board-voices-naming", board, boardView(finishedWithVoices(now: now), namingVoices: true)),
             sheet("meeting-board-notes-failed", small, boardView(notesFailed(now: now))),
             sheet("meeting-board-notes-unavailable", small, boardView(notesUnavailable(now: now))),
             sheet("meeting-board-readout", board, boardView(liveEnglish(now: now), readingOut: true)),

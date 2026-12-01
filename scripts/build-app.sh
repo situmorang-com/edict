@@ -292,10 +292,22 @@ CNF
 ensure_identity
 
 # --------------------------------------------------------------------- build
+# The extra flags make the compiler write down the constant values Shortcuts metadata is built
+# from (the titles and parameters in Sources/Edict/Intents.swift). Xcode passes them by itself; a
+# Swift package build with the older build system does not. The newer one (the default on this
+# toolchain) gathers them unasked, and the flags are then harmless: measured, the build succeeds
+# and writes the same file. Passed to both calls so --show-bin-path names the same build.
+CONST_FLAGS=(-Xswiftc -emit-const-values -Xswiftc -Xfrontend -Xswiftc -const-gather-protocols-file
+             -Xswiftc -Xfrontend -Xswiftc "$ROOT/scripts/app-intents-protocols.json")
 say "swift build -c release"
-( cd "$ROOT" && swift build -c release )
-BIN="$(cd "$ROOT" && swift build -c release --show-bin-path)/$APP_NAME"
+( cd "$ROOT" && swift build -c release "${CONST_FLAGS[@]}" )
+BIN_DIR="$(cd "$ROOT" && swift build -c release "${CONST_FLAGS[@]}" --show-bin-path)"
+BIN="$BIN_DIR/$APP_NAME"
 [ -x "$BIN" ] || die "no executable at $BIN"
+# The read-only `edict` command. Built as edict-cli because Edict and edict are one name on a
+# case-insensitive disk; it goes into the bundle, and is linked into ~/.local/bin on install.
+CLI_BIN="$BIN_DIR/edict-cli"
+[ -x "$CLI_BIN" ] || die "no executable at $CLI_BIN"
 
 # ------------------------------------------------------------------ assemble
 say "Assembling $APP"
@@ -344,6 +356,49 @@ install -m 755 "$BIN" "$APP/Contents/MacOS/$APP_NAME"
 # the names, so Console and CrashReporter print hex for internal Swift frames.
 cp "$BIN" "$ROOT/build/$APP_NAME.unstripped"
 strip -S -x "$APP/Contents/MacOS/$APP_NAME"
+
+# The command-line helper, stripped for the same reason and before any signing for the same
+# reason. Contents/Helpers is where nested tools go; it is signed on its own below, before the
+# app, because the app's seal covers it.
+mkdir -p "$APP/Contents/Helpers"
+install -m 755 "$CLI_BIN" "$APP/Contents/Helpers/edict"
+strip -S -x "$APP/Contents/Helpers/edict"
+
+# Shortcuts actions. Xcode generates this metadata bundle during a build; a package build does
+# not, so the same tool is run by hand against the app's own module. Without Metadata.appintents
+# the app runs and Shortcuts simply lists no actions for it, which is why its absence fails the
+# build here instead of being found weeks later.
+say "Generating Shortcuts metadata"
+INTENTS_WORK="$(mktemp -d)"
+find "$ROOT/Sources/$APP_NAME" -name '*.swift' > "$INTENTS_WORK/sources.txt"
+# This build's arm64 values for the app's module only. Not chosen by date: the compiler leaves an
+# unchanged file untouched, so a current file can be older than the last edit elsewhere.
+# Two layouts, because SwiftPM has two build systems: the newer one writes
+# .build/out/Intermediates.noindex/<package>.build/Release/<product>-p.build/…, the older one
+# .build/<triple>/release/<target>.build/…. Measured on 2026-12-01 with the newer: one file,
+# Edict-primary.swiftconstvalues, for the whole module.
+find "$ROOT/.build" -name '*.swiftconstvalues' \
+  \( -path "*/Release/$APP_NAME-p.build/*" -o -path "*/release/$APP_NAME.build/*" \) \
+  > "$INTENTS_WORK/constvalues.txt" || true
+if [ ! -s "$INTENTS_WORK/constvalues.txt" ]; then
+  die "the build wrote no .swiftconstvalues for the $APP_NAME module; Shortcuts metadata cannot be made"
+fi
+xcrun appintentsmetadataprocessor --output "$APP/Contents/Resources" \
+  --toolchain-dir "$(dirname "$(dirname "$(dirname "$(xcrun --find swift)")")")" \
+  --module-name "$APP_NAME" --sdk-root "$(xcrun --show-sdk-path)" \
+  --xcode-version "$(xcodebuild -version | awk '/Build version/{print $3}')" \
+  --platform-family macOS --deployment-target "$MIN_OS" --target-triple "arm64-apple-macos$MIN_OS" \
+  --binary-file "$APP/Contents/MacOS/$APP_NAME" \
+  --source-file-list "$INTENTS_WORK/sources.txt" --swift-const-vals-list "$INTENTS_WORK/constvalues.txt" \
+  --force --quiet-warnings > "$INTENTS_WORK/processor.log" 2>&1 || {
+    cat "$INTENTS_WORK/processor.log" >&2
+    die "appintentsmetadataprocessor failed"
+  }
+if [ ! -d "$APP/Contents/Resources/Metadata.appintents" ]; then
+  cat "$INTENTS_WORK/processor.log" >&2
+  die "Shortcuts metadata was not generated"
+fi
+rm -rf "$INTENTS_WORK"
 
 # Assets go into Contents/Resources and are read via Bundle.main.
 # NEVER put a SwiftPM <Target>_<Target>.bundle at the .app root: codesign then fails
@@ -439,6 +494,14 @@ if grep -q '<!--' "$ENT"; then die "entitlements contain an XML comment; AMFI ca
 say "Signing with \"$CERT_CN\""
 find "$APP" -name '*.cstemp' -delete            # stale temps break the resource seal
 xattr -cr "$APP" || true                        # drop com.apple.quarantine etc.
+# Inside out: the helper first, then the app whose seal includes it. The helper asks for no
+# permission and gets no entitlements: it reads two JSON files in the user's own folder.
+codesign --force --sign "$CERT_CN" \
+         --identifier "$BUNDLE_ID.cli" \
+         --options runtime \
+         --keychain "$KEYCHAIN" \
+         --timestamp=none \
+         "$APP/Contents/Helpers/edict"
 codesign --force --sign "$CERT_CN" \
          --identifier "$BUNDLE_ID" \
          --entitlements "$ENT" \
@@ -459,6 +522,15 @@ if [ "${1:-}" = "install" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
       -f "$INSTALL_DIR/$APP_NAME.app"
   FINAL="$INSTALL_DIR/$APP_NAME.app"
+  # The `edict` command, where a shell will find it. A link, so it always runs the helper inside
+  # the installed app and a rebuild cannot leave an old copy behind. Only into ~/.local/bin, and
+  # only when that folder already exists: this script does not decide what is on the user's PATH.
+  if [ -d "$HOME/.local/bin" ]; then
+    ln -sfn "$FINAL/Contents/Helpers/edict" "$HOME/.local/bin/edict"
+    say "Linked the edict command into ~/.local/bin"
+  else
+    warn "~/.local/bin does not exist, so the edict command was not linked. It is at $FINAL/Contents/Helpers/edict"
+  fi
 else
   FINAL="$APP"
 fi

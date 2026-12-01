@@ -650,6 +650,65 @@ public final class AppModel {
             importsAwaitingLoad = []
             enqueueImports(held)
         }
+        // After the stores are loaded, for the reason `storesLoaded` exists: a recording found in
+        // the folder at launch must not finish before history has been read.
+        refreshWatchFolder()
+    }
+
+    // MARK: Automation
+
+    /// What happened to a file a Shortcuts action asked to have transcribed.
+    public enum AutomationImport: Sendable {
+        case queued
+        /// Not audio or video the engine can open.
+        case notMedia
+        /// The queue would not take it — it is already there.
+        case refused
+    }
+
+    /// Wait until history and the dictionary have been read. A Shortcuts action can start the app
+    /// with no window, and `bootstrap` is otherwise the main window's to call.
+    private func loadedForAutomation() async {
+        if !didBootstrap { await bootstrap() }
+        while !storesLoaded { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// The stored transcripts, newest first, for a Shortcuts action.
+    public func transcriptsForAutomation() async -> [Transcript] {
+        await loadedForAutomation()
+        return history.transcripts
+    }
+
+    /// Queue a file for transcription on behalf of a Shortcuts action, without changing the pane:
+    /// the action runs in the background and must not rearrange a window the user is looking at.
+    public func transcribeForAutomation(_ url: URL) async -> AutomationImport {
+        guard ImportableMedia.accepts(url) else { return .notMedia }
+        await loadedForAutomation()
+        return importQueue.enqueue([url], localeIdentifier: importLocaleOverride).isEmpty ? .refused : .queued
+    }
+
+    // MARK: Watch folder
+
+    @ObservationIgnored private lazy var watchFolder = WatchFolder(
+        accepts: ImportableMedia.accepts,
+        onProgress: { [weak self] date in self?.settings.watchFolderSince = date },
+        onFiles: { [weak self] urls in
+            guard let self else { return }
+            // Queued without changing the pane: nobody asked for this just now, and a window that
+            // jumps to IMPORT while the user is reading something else is an interruption.
+            _ = self.importQueue.enqueue(urls, localeIdentifier: nil)
+        }
+    )
+
+    /// Start, move or stop the folder watch to match `Settings.watchFolderPath`. Called at launch
+    /// and by the Settings row that changes the folder.
+    public func refreshWatchFolder() {
+        guard storesLoaded else { return }
+        guard let path = settings.watchFolderPath else {
+            watchFolder.stop()
+            return
+        }
+        watchFolder.start(folder: URL(fileURLWithPath: path, isDirectory: true), since: settings.watchFolderSince)
     }
 
     /// True once history and the dictionary have been read from disk.
@@ -673,6 +732,7 @@ public final class AppModel {
         show(notice: nil)
         controller.shutdown()
         meetings.shutdown()
+        watchFolder.stop()
         // A Whisper import runs as a separate process for minutes; without this it outlives Edict.
         MeetingTool.stopAllRuns()
         history.flushPendingSave()

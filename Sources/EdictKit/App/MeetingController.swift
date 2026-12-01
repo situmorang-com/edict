@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import Observation
@@ -31,6 +32,7 @@ public final class MeetingController {
     // MARK: Collaborators
 
     @ObservationIgnored private let settings: Settings
+    @ObservationIgnored private let playback = MeetingPlayback()
     @ObservationIgnored private let engine: SpeechEngine
     @ObservationIgnored private let writer = MeetingNotesWriter()
     @ObservationIgnored private var policy = MeetingNotesPolicy()
@@ -263,9 +265,15 @@ public final class MeetingController {
     private func apply(_ event: MeetingTrackEvent) {
         guard let state = live, state.phase.isLive || state.phase == .starting || state.phase == .finishing else { return }
         switch event {
-        case .line(let line):
-            MeetingLine.insert(line, into: &state.record.lines)
+        case .line(var line):
             state.volatile[line.speaker] = ""
+            if settings.removeFillers {
+                // "Uh" and "um" come out before the line is kept, so the notes model is not asked
+                // to read them either. A line that was nothing else is not a line.
+                line.text = FillerFilter.strip(line.text, localeIdentifier: state.record.localeIdentifier).text
+                guard !line.text.isEmpty else { return }
+            }
+            MeetingLine.insert(line, into: &state.record.lines)
             store.saveSoon(state.record)
         case .volatile(let speaker, let text):
             state.volatile[speaker] = text
@@ -444,8 +452,49 @@ public final class MeetingController {
                 return MeetingMarkdownFile.save(state.record)
             },
             toggleMuteMe: { [weak self] in self?.toggleMuteMe() },
-            recordMeAnyway: { [weak self] in self?.recordMeAnyway() }
+            recordMeAnyway: { [weak self] in self?.recordMeAnyway() },
+            renameVoice: { [weak self] letter, name in
+                guard let self, let state = self.live else { return }
+                MeetingVoices.rename(letter, to: name, in: &state.record)
+                self.store.saveSoon(state.record)
+            },
+            setVoiceMine: { [weak self] letter, isMine in
+                guard let self, let state = self.live else { return }
+                MeetingVoices.setMine(letter, isMine, in: &state.record)
+                self.store.saveSoon(state.record)
+            },
+            playLine: { [weak self] line in self?.play(line) }
         )
+    }
+
+    // MARK: Playing a line
+
+    /// Play one line of a finished meeting from its recording, or stop it if it is the one playing.
+    ///
+    /// The mixed file when the after-call pass made one — its clock is the transcript's — and the
+    /// speaker's own track otherwise. Nothing is played during a recording: the sound would go
+    /// straight back into the call's track.
+    private func play(_ line: MeetingLine) {
+        guard let state = live, !isRecording else { return }
+        if state.playingLineID == line.id {
+            playback.stop()
+            state.playingLineID = nil
+            return
+        }
+        let folder = store.folder(for: state.record.id)
+        let candidates = ["mixed.m4a"] + [state.record.audioFiles[line.speaker]].compactMap { $0 }
+        guard let file = candidates.map({ folder.appendingPathComponent($0) })
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) })
+        else {
+            state.playingLineID = nil
+            return
+        }
+        let id = line.id
+        let started = playback.play(file, from: line.start, to: line.end) { [weak self] in
+            guard let state = self?.live, state.playingLineID == id else { return }
+            state.playingLineID = nil
+        }
+        state.playingLineID = started ? id : nil
     }
 
     public func pauseOrResume() {
@@ -547,11 +596,13 @@ public final class MeetingController {
         accurateTask = Task { [weak self] in
             let mixed = folder.appendingPathComponent("mixed.m4a")
             let outcome: MeetingAccuratePass
+            var transcript: MeetingTranscript?
             do {
                 try await MeetingRecorder.mixdown(tracks, to: mixed)
-                let transcript = try await tool.run(audio: mixed, language: language)
+                let read = try await tool.run(audio: mixed, language: language)
                 let file = "accurate-transcript.md"
-                try Data(Self.markdown(transcript).utf8).write(to: folder.appendingPathComponent(file), options: .atomic)
+                try Data(Self.markdown(read).utf8).write(to: folder.appendingPathComponent(file), options: .atomic)
+                transcript = read
                 outcome = .done(file: file)
             } catch is CancellationError {
                 outcome = .failed(reason: "Stopped before it finished.")
@@ -559,11 +610,23 @@ public final class MeetingController {
                 outcome = .failed(reason: error.localizedDescription)
             }
             guard let self else { return }
+            // The turns become the meeting's own lines, with the voices apart and the user's own
+            // voice found by which track had words when it spoke. See `MeetingVoices`.
+            let fillers = self.settings.removeFillers
+            func finish(_ record: inout MeetingRecord) {
+                record.accuratePass = outcome
+                guard let transcript else { return }
+                let lines = MeetingVoices.lines(
+                    from: transcript, live: record.lines,
+                    fillersIn: fillers ? record.localeIdentifier : nil
+                )
+                if !lines.isEmpty { record.accurateLines = lines }
+            }
             if let state = self.live, state.record.id == id {
-                state.record.accuratePass = outcome
+                finish(&state.record)
                 try? self.store.save(state.record)
             } else if var saved = self.store.meetings.first(where: { $0.id == id }) {
-                saved.accuratePass = outcome
+                finish(&saved)
                 try? self.store.save(saved)
             }
         }
@@ -713,5 +776,56 @@ enum MeetingMarkdownFile {
             Log.data.error("Could not save the meeting's Markdown: \(error.localizedDescription, privacy: .public)")
             return .failed("Not saved")
         }
+    }
+}
+
+// MARK: - Playback
+
+/// Plays a stretch of a meeting's recording.
+///
+/// `AVAudioPlayer` rather than an engine: one file, one stretch, no mixing. A little is played
+/// before the line and after it, because the tool's turn boundaries are good to about a second and
+/// a line cut at its first syllable is harder to check than one with a breath of lead-in.
+@MainActor
+final class MeetingPlayback {
+
+    nonisolated static let leadIn: TimeInterval = 0.6
+    nonisolated static let tail: TimeInterval = 0.4
+
+    private var player: AVAudioPlayer?
+    private var stopTask: Task<Void, Never>?
+
+    /// The stretch actually played for a line from `start` to `end` in a file `duration` long.
+    nonisolated static func window(start: TimeInterval, end: TimeInterval, duration: TimeInterval) -> ClosedRange<TimeInterval>? {
+        guard duration > 0, start < duration else { return nil }
+        let from = max(0, start - leadIn)
+        let to = min(duration, max(end, start) + tail)
+        return to > from ? from...to : nil
+    }
+
+    /// - Returns: false when the file could not be opened or the line lies outside it.
+    func play(_ file: URL, from start: TimeInterval, to end: TimeInterval, finished: @escaping @MainActor () -> Void) -> Bool {
+        stop()
+        guard let player = try? AVAudioPlayer(contentsOf: file),
+              let window = Self.window(start: start, end: end, duration: player.duration) else { return false }
+        player.currentTime = window.lowerBound
+        guard player.play() else { return false }
+        self.player = player
+        let length = window.upperBound - window.lowerBound
+        stopTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(length))
+            guard !Task.isCancelled else { return }
+            self?.player?.stop()
+            self?.player = nil
+            finished()
+        }
+        return true
+    }
+
+    func stop() {
+        stopTask?.cancel()
+        stopTask = nil
+        player?.stop()
+        player = nil
     }
 }

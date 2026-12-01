@@ -220,6 +220,12 @@ public final class Settings {
         public static let meetingLanguage = AppLanguage.primary
         /// **On.** After a meeting, run `transcribe-meeting` over the recording when it is installed.
         public static let meetingAccuratePass = true
+        /// **On.** The spoken marks the engine was measured leaving as words: Indonesian "buka kutip" and "tutup kutip". See `SpokenMarks`.
+        public static let extraSpokenMarks = true
+        /// **Off.** "Literal comma" types the word "comma". Off because a clause that really ends in the word "literal" would be rewritten too. See `SpokenMarks`.
+        public static let literalEscape = false
+        /// **On.** Leave "uh", "um" and "hmm" out of meeting lines and imported transcripts. Never applied to a dictation: the dictation engine was measured emitting none. See `FillerFilter`.
+        public static let removeFillers = true
     }
 
     /// The hard ceiling on contextual strings handed to the analyzer. See `Default.biasingLimit`.
@@ -526,6 +532,23 @@ public final class Settings {
         }
     }
 
+    /// Files that arrived in the watch folder up to this moment are not transcribed: they were
+    /// there when the watch began, or were queued in an earlier run. Set when the folder is chosen
+    /// and moved forward as files are queued.
+    public var watchFolderSince: Date {
+        didSet { write(watchFolderSince.timeIntervalSinceReferenceDate, .watchFolderSince) }
+    }
+
+    /// Choose the folder to watch, or `nil` to stop. Files already in it are left alone.
+    public func setWatchFolder(_ url: URL?, now: Date = Date()) {
+        if let url {
+            watchFolderSince = now
+            watchFolderPath = url.path
+        } else {
+            watchFolderPath = nil
+        }
+    }
+
     // MARK: Meetings
 
     public var meetingDetection: Bool {
@@ -552,6 +575,21 @@ public final class Settings {
 
     public var meetingAccuratePass: Bool {
         didSet { write(meetingAccuratePass, .meetingAccuratePass) }
+    }
+
+    /// Whether hesitation sounds are left out of meeting lines and imported transcripts. See `FillerFilter`.
+    public var removeFillers: Bool {
+        didSet { write(removeFillers, .removeFillers) }
+    }
+
+    /// Whether saying "literal" before a punctuation mark's name types the name. See `SpokenMarks`.
+    public var literalEscape: Bool {
+        didSet { write(literalEscape, .literalEscape) }
+    }
+
+    /// Whether the spoken marks the engine leaves as words are turned into marks. See `SpokenMarks`.
+    public var extraSpokenMarks: Bool {
+        didSet { write(extraSpokenMarks, .extraSpokenMarks) }
     }
 
     public var historyLimit: Int {
@@ -630,12 +668,17 @@ public final class Settings {
             .compactMapValues(AppLanguage.init(rawValue:))
         appAutoSend = Set(defaults.object(forKey: Key.appAutoSend.storageKey) as? [String] ?? [])
         sendPhraseEnabled = bool(.sendPhraseEnabled, Default.sendPhraseEnabled)
+        extraSpokenMarks = bool(.extraSpokenMarks, Default.extraSpokenMarks)
+        literalEscape = bool(.literalEscape, Default.literalEscape)
+        removeFillers = bool(.removeFillers, Default.removeFillers)
         sendPhrases = defaults.object(forKey: Key.sendPhrases.storageKey) as? [String] ?? Default.sendPhrases
         suggestRulesFromEdits = bool(.suggestRulesFromEdits, Default.suggestRulesFromEdits)
         screenBiasing = bool(.screenBiasing, Default.screenBiasing)
         mixedLanguageDictation = bool(.mixedLanguageDictation, Default.mixedLanguageDictation)
         importRereadsSecondLanguage = bool(.importRereadsSecondLanguage, Default.importRereadsSecondLanguage)
         watchFolderPath = defaults.string(forKey: Key.watchFolderPath.storageKey)
+        watchFolderSince = (defaults.object(forKey: Key.watchFolderSince.storageKey) as? Double)
+            .map(Date.init(timeIntervalSinceReferenceDate:)) ?? Date()
         meetingDetection = bool(.meetingDetection, Default.meetingDetection)
         meetingIgnoredApps = Set((defaults.object(forKey: Key.meetingIgnoredApps.storageKey) as? [String] ?? [])
             .compactMap(MeetingApp.init(rawValue:)))
@@ -685,12 +728,16 @@ public final class Settings {
         appLanguageChoices = [:]
         appAutoSend = []
         sendPhraseEnabled = Default.sendPhraseEnabled
+        extraSpokenMarks = Default.extraSpokenMarks
+        literalEscape = Default.literalEscape
+        removeFillers = Default.removeFillers
         sendPhrases = Default.sendPhrases
         suggestRulesFromEdits = Default.suggestRulesFromEdits
         screenBiasing = Default.screenBiasing
         mixedLanguageDictation = Default.mixedLanguageDictation
         importRereadsSecondLanguage = Default.importRereadsSecondLanguage
         watchFolderPath = nil
+        watchFolderSince = Date()
         meetingDetection = Default.meetingDetection
         meetingIgnoredApps = []
         meetingChord = Default.meetingChord
@@ -778,7 +825,10 @@ public final class Settings {
         case warnWhenMicSilent, quietOtherAudio, microphonePriority, skipBuiltInMicWhenLidClosed
         case appLanguages, appAutoSend, sendPhraseEnabled, sendPhrases
         case suggestRulesFromEdits, screenBiasing, mixedLanguageDictation
-        case importRereadsSecondLanguage, watchFolderPath
+        case importRereadsSecondLanguage, watchFolderPath, watchFolderSince
+        case extraSpokenMarks
+        case literalEscape
+        case removeFillers
         case meetingDetection, meetingIgnoredApps, meetingChord, meetingLanguage, meetingAccuratePass
 
         var storageKey: String { "edict.\(rawValue)" }

@@ -95,13 +95,24 @@ public struct MeetingLine: Codable, Sendable, Hashable, Identifiable {
     public var start: TimeInterval
     public var end: TimeInterval
     public var text: String
+    /// Which voice said it, as the after-call speaker model labelled it: "A", "B"…, or "?" where
+    /// it heard words and nobody talking. `nil` on every live line, which knows only the track.
+    public var voice: String?
+    /// Why this line should be checked by ear, in the after-call tool's own words ("models
+    /// disagree — …"), or `nil` when nothing was raised about it.
+    public var note: String?
 
-    public init(id: UUID = UUID(), speaker: MeetingSpeaker, start: TimeInterval, end: TimeInterval, text: String) {
+    public init(
+        id: UUID = UUID(), speaker: MeetingSpeaker, start: TimeInterval, end: TimeInterval, text: String,
+        voice: String? = nil, note: String? = nil
+    ) {
         self.id = id
         self.speaker = speaker
         self.start = start
         self.end = end
         self.text = text
+        self.voice = voice
+        self.note = note
     }
 
     public var wordCount: Int { text.split(whereSeparator: \.isWhitespace).count }
@@ -187,6 +198,15 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
     /// Audio track file names inside the meeting folder, by speaker.
     public var audioFiles: [MeetingSpeaker: String]
     public var accuratePass: MeetingAccuratePass
+    /// The after-call transcript, one line per speaker turn, once that pass has finished. `nil`
+    /// until then and for every meeting recorded before it was kept. The live `lines` stay as they
+    /// were: they are what the notes were written from.
+    public var accurateLines: [MeetingLine]?
+    /// Names the user gave the voices, by the speaker model's letter.
+    public var speakerNames: [String: String]?
+
+    /// What a reader should be shown: the after-call transcript when there is one.
+    public var bestLines: [MeetingLine] { accurateLines ?? lines }
 
     public init(
         id: UUID = UUID(), title: String, app: MeetingApp, startedAt: Date = Date(),
@@ -259,6 +279,8 @@ public final class MeetingLiveState {
     public var trackProblem: [MeetingSpeaker: String]
     /// Whether Edict is recording the user's voice right now, and why not when it isn't.
     public var micStatus: MeetingMicStatus = .recording
+    /// The line being played back from the recording, if any.
+    public var playingLineID: UUID?
 
     public init(record: MeetingRecord, phase: Phase = .starting) {
         self.record = record
@@ -289,6 +311,12 @@ public struct MeetingBoardActions {
     public var toggleMuteMe: @MainActor () -> Void
     /// RECORD ME: record the user for this meeting even though the call app's mute state is unreadable.
     public var recordMeAnyway: @MainActor () -> Void
+    /// Give the voice with this letter a name; an empty name takes it away.
+    public var renameVoice: @MainActor (String, String) -> Void
+    /// Say that the voice with this letter is, or is not, the user's own.
+    public var setVoiceMine: @MainActor (String, Bool) -> Void
+    /// Play this line from the recording, or stop it if it is the one playing.
+    public var playLine: @MainActor (MeetingLine) -> Void
 
     public init(
         stop: @escaping @MainActor () -> Void = {},
@@ -298,8 +326,14 @@ public struct MeetingBoardActions {
         revealFolder: @escaping @MainActor () -> Void = {},
         saveMarkdown: @escaping @MainActor () -> ActionReport? = { nil },
         toggleMuteMe: @escaping @MainActor () -> Void = {},
-        recordMeAnyway: @escaping @MainActor () -> Void = {}
+        recordMeAnyway: @escaping @MainActor () -> Void = {},
+        renameVoice: @escaping @MainActor (String, String) -> Void = { _, _ in },
+        setVoiceMine: @escaping @MainActor (String, Bool) -> Void = { _, _ in },
+        playLine: @escaping @MainActor (MeetingLine) -> Void = { _ in }
     ) {
+        self.renameVoice = renameVoice
+        self.setVoiceMine = setVoiceMine
+        self.playLine = playLine
         self.toggleMuteMe = toggleMuteMe
         self.recordMeAnyway = recordMeAnyway
         self.stop = stop

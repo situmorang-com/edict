@@ -417,9 +417,53 @@ struct RefinementBlock: View {
 struct InsertedRefinement: View {
 
     let record: RefinementRecord
+    /// Closed by default: the instructions are evidence, read when a clean-up looks wrong.
+    @State private var showsInstructions: Bool
+
+    init(record: RefinementRecord, showsInstructions: Bool = false) {
+        self.record = record
+        self._showsInstructions = State(initialValue: showsInstructions)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: D.space.labelGap) {
+            content
+            // Offered whenever the model was, or would have been, asked: for a clean-up that was
+            // refused by a code check this is the first thing worth reading.
+            instructions
+        }
+    }
+
+    @ViewBuilder private var instructions: some View {
+        let sent = SentInstructions(for: record)
+        HStack(spacing: D.space.sm) {
+            Spacer(minLength: D.space.xs)
+            TapeButton(showsInstructions ? "Hide instructions" : "What the model was told") {
+                showsInstructions.toggle()
+            }
+            .help("Shows the instructions the on-device model was given for this clean-up.")
+        }
+        if showsInstructions {
+            SilkscreenLabel("Told to the model · \(RefinementBlock.resultLabel(record.action)) · "
+                            + "\((record.tone ?? .neutral).label)", weight: .tiny)
+                .silkscreenDecorative()
+            RecessedWell(fill: .list) {
+                Text(sent.text + "\n\n" + sent.promptFrame)
+                    .typeStyle(D.type.caption)
+                    .foregroundStyle(D.color.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            Text(sent.sentence)
+                .typeStyle(D.type.explain)
+                .foregroundStyle(sent.match == .same ? D.color.textSecondary : D.color.alert)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        Group {
             if let text = record.text, !text.isEmpty {
                 HStack(spacing: D.space.sm) {
                     SilkscreenLabel("Inserted", weight: .tiny)

@@ -24,6 +24,19 @@ enum MeetingBoardMetrics {
     static let timeColumn: CGFloat = 42
     /// "Them" at `D.type.bodyEmphasis` plus its colon, with a hair to spare.
     static let speakerColumn: CGFloat = 40
+    /// The speaker column once the voices are apart: "Speaker A:" fits, and a longer name the user
+    /// typed is cut with an ellipsis rather than pushing the text column about line by line.
+    static let namedSpeakerColumn: CGFloat = 84
+    /// The widest the speaker column grows for a typed name. Past it the name is cut.
+    static let speakerColumnMax: CGFloat = 132
+    /// How many voices the naming list shows before it scrolls.
+    static let voiceRowsShown = 6
+
+    /// The speaker column for labels up to `count` characters: about 7.4pt a character at
+    /// `D.type.bodyEmphasis`, plus the colon.
+    static func speakerWidth(forCharacters count: Int) -> CGFloat {
+        min(speakerColumnMax, max(namedSpeakerColumn, CGFloat(count + 1) * 7.4))
+    }
 
     /// How close to the bottom counts as "at the bottom" for auto-scroll. One body line: a user who
     /// is within a line of the end has not scrolled away to read something.
@@ -80,6 +93,8 @@ public struct MeetingBoardView: View {
     private let unbounded: Bool
     /// Render-harness clock. `nil` in the app, where a timeline drives the clock.
     private let fixedNow: Date?
+    /// Render-harness only: opens the transcript column's list of voices.
+    private let namingVoices: Bool
 
     @State private var readingOut: Bool
     @State private var titleDraft: String
@@ -94,8 +109,10 @@ public struct MeetingBoardView: View {
         actions: MeetingBoardActions,
         unbounded: Bool,
         readingOut: Bool = false,
+        namingVoices: Bool = false,
         now: Date? = nil
     ) {
+        self.namingVoices = namingVoices
         self.state = state
         self.actions = actions
         self.unbounded = unbounded
@@ -143,7 +160,7 @@ public struct MeetingBoardView: View {
                 SeamDivider(.horizontal, depth: .channel, inset: D.radius.chassis)
             }
             HStack(alignment: .top, spacing: D.space.md) {
-                TranscriptColumn(state: state, unbounded: unbounded)
+                TranscriptColumn(state: state, actions: actions, unbounded: unbounded, namingVoices: namingVoices)
                 PointersColumn(state: state, unbounded: unbounded)
                 SoFarColumn(state: state, unbounded: unbounded, fixedNow: fixedNow)
             }
@@ -701,21 +718,64 @@ private struct MeetingEmptyTray: View {
 private struct TranscriptColumn: View {
 
     let state: MeetingLiveState
+    let actions: MeetingBoardActions
     let unbounded: Bool
 
+    /// Whether the list of voices to name is open. Closed until asked for: it is nine rows on a
+    /// nine-person call.
+    @State private var namingVoices: Bool
+
+    init(state: MeetingLiveState, actions: MeetingBoardActions, unbounded: Bool, namingVoices: Bool = false) {
+        self.state = state
+        self.actions = actions
+        self.unbounded = unbounded
+        self._namingVoices = State(initialValue: namingVoices)
+        // A meeting being read back starts at its first line; one being recorded follows its last.
+        let readingBack = !(state.phase.isLive || state.phase == .starting) && state.record.accurateLines != nil
+        self._position = State(initialValue: ScrollPosition(edge: readingBack ? .top : .bottom))
+        self._pinned = State(initialValue: !readingBack)
+    }
+
+    /// The after-call transcript once the meeting is over and that pass has finished; the live
+    /// lines until then, and always while recording.
+    private var shown: [MeetingLine] {
+        state.phase.isLive || state.phase == .starting ? state.record.lines : state.record.bestLines
+    }
+
+    private var showsVoices: Bool {
+        !(state.phase.isLive || state.phase == .starting) && state.record.accurateLines != nil
+    }
+
+    /// A line can be played once nothing is being recorded: the sound would otherwise go straight
+    /// into the call's track.
+    private var canPlay: Bool {
+        switch state.phase {
+        case .finished, .failed: !state.record.audioFiles.isEmpty
+        default: false
+        }
+    }
+
     /// Starts at the bottom and stays there while the user has not scrolled away.
-    @State private var position = ScrollPosition(edge: .bottom)
-    @State private var pinned = true
+    @State private var position: ScrollPosition
+    @State private var pinned: Bool
 
     var body: some View {
         PanelSurface("Transcript", inset: D.space.wellInset) {
-            RecessedWell(fill: .list, inset: 0) {
-                if state.record.lines.isEmpty && tails.isEmpty {
-                    MeetingEmptyTray(heading: "Listening…", lines: [listeningLine])
-                } else if unbounded {
-                    MeetingColumnScroll(unbounded: true, keep: .bottom) { lines }
-                } else {
-                    scrolling
+            VStack(alignment: .leading, spacing: D.space.sm) {
+                // Above the scrolling lines, not in them: the transcript opens at its last line,
+                // and a key that names the speakers must not be an hour of scrolling away.
+                if showsVoices {
+                    voicesHeader
+                    if namingVoices { voiceList }
+                }
+                RecessedWell(fill: .list, inset: 0) {
+                    if shown.isEmpty && tails.isEmpty {
+                        MeetingEmptyTray(heading: "Listening…", lines: [listeningLine])
+                    } else if unbounded {
+                        MeetingColumnScroll(unbounded: true, keep: showsVoices ? .top : .bottom) { lines }
+                    } else {
+                        scrolling
+                    }
                 }
             }
         }
@@ -726,7 +786,7 @@ private struct TranscriptColumn: View {
         ScrollView { lines }
             .scrollContentBackground(.hidden)
             .scrollPosition($position)
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(showsVoices ? .top : .bottom)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y + geometry.containerSize.height
                     >= geometry.contentSize.height - MeetingBoardMetrics.pinSlack
@@ -738,7 +798,8 @@ private struct TranscriptColumn: View {
                 position.scrollTo(edge: .bottom)
             }
             .overlay(alignment: .bottomTrailing) {
-                if !pinned {
+                // Only while lines are still arriving: a finished transcript has no "latest".
+                if !pinned, !showsVoices {
                     TapeButton("Latest") {
                         pinned = true
                         withAnimation(D.motion.panel) { position.scrollTo(edge: .bottom) }
@@ -770,17 +831,84 @@ private struct TranscriptColumn: View {
 
     @ViewBuilder
     private var rows: some View {
-        ForEach(state.record.lines) { line in
+        ForEach(shown) { line in
             MeetingLineRow(
                 time: MeetingDigest.clock(line.start),
                 speaker: line.speaker,
+                label: MeetingVoices.label(for: line, names: state.record.speakerNames),
+                speakerWidth: speakerWidth,
                 text: line.text,
-                provisional: false
+                note: line.note,
+                provisional: false,
+                isPlaying: state.playingLineID == line.id,
+                play: canPlay ? { actions.playLine(line) } : nil
             )
         }
         ForEach(tails, id: \.speaker) { tail in
-            MeetingLineRow(time: nil, speaker: tail.speaker, text: tail.text, provisional: true)
+            MeetingLineRow(
+                time: nil, speaker: tail.speaker, label: tail.speaker.label,
+                speakerWidth: MeetingBoardMetrics.speakerColumn,
+                text: tail.text, note: nil, provisional: true, isPlaying: false, play: nil
+            )
         }
+    }
+
+    /// Wide enough for the longest name in use, within limits: one long name must not take the
+    /// text column from every line.
+    private var speakerWidth: CGFloat {
+        guard showsVoices else { return MeetingBoardMetrics.speakerColumn }
+        let longest = shown.map { MeetingVoices.label(for: $0, names: state.record.speakerNames).count }.max() ?? 0
+        return MeetingBoardMetrics.speakerWidth(forCharacters: longest)
+    }
+
+    /// One row per voice. Scrolls on its own past six, so a large call cannot push the transcript
+    /// off the column.
+    @ViewBuilder private var voiceList: some View {
+        let voices = MeetingVoices.voices(in: shown)
+        let rows = VStack(alignment: .leading, spacing: D.space.xs) {
+            ForEach(voices) { voice in
+                MeetingVoiceRow(
+                    voice: voice,
+                    name: state.record.speakerNames?[voice.letter] ?? "",
+                    isPlaying: state.playingLineID == voice.firstLine.id,
+                    canPlay: canPlay,
+                    unbounded: unbounded,
+                    actions: actions
+                )
+            }
+        }
+        if voices.count > MeetingBoardMetrics.voiceRowsShown, !unbounded {
+            ScrollView { rows }
+                .frame(height: CGFloat(MeetingBoardMetrics.voiceRowsShown) * (D.size.buttonHeight + D.space.xs))
+        } else {
+            rows
+        }
+    }
+
+    /// Says which transcript this is, and opens the list of voices.
+    private var voicesHeader: some View {
+        let voices = MeetingVoices.voices(in: shown)
+        let toCheck = shown.filter { $0.note != nil }.count
+        return HStack(spacing: D.space.sm) {
+            Text(Self.voicesSentence(voices: voices.count, toCheck: toCheck))
+                .typeStyle(D.type.explain)
+                .foregroundStyle(D.color.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !voices.isEmpty {
+                TapeButton(namingVoices ? "Done" : "Name speakers", isLatched: namingVoices) {
+                    namingVoices.toggle()
+                }
+                .help("Give each voice a name. Play a voice's first line to hear whose it is.")
+            }
+        }
+    }
+
+    static func voicesSentence(voices: Int, toCheck: Int) -> String {
+        var sentence = "After-call transcript"
+        if voices > 0 { sentence += " · \(voices) \(voices == 1 ? "voice" : "voices")" }
+        if toCheck > 0 { sentence += " · \(toCheck) to check" }
+        return sentence
     }
 
     /// The words still being heard, per track, in a fixed order so the two tails never swap places.
@@ -795,7 +923,7 @@ private struct TranscriptColumn: View {
     /// Changes whenever something is appended at the bottom.
     private var tailKey: Int {
         var hasher = Hasher()
-        hasher.combine(state.record.lines.count)
+        hasher.combine(shown.count)
         for tail in tails { hasher.combine(tail.text) }
         return hasher.finalize()
     }
@@ -810,32 +938,137 @@ private struct TranscriptColumn: View {
 
 /// `04:12  You   …`. A fixed-pitch time column and a fixed speaker column, so the text column has
 /// one left edge to read down.
+///
+/// On a finished meeting the time is a key: pressing it plays the line from the recording, which is
+/// the only way to settle a line the two readers disagreed on.
 private struct MeetingLineRow: View {
     let time: String?
     let speaker: MeetingSpeaker
+    let label: String
+    let speakerWidth: CGFloat
     let text: String
+    /// Why this line should be checked by ear, or nil.
+    let note: String?
     let provisional: Bool
+    let isPlaying: Bool
+    let play: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: D.space.sm) {
-            Text(time ?? "··:··")
-                .typeStyle(D.type.counterSmall)
-                .foregroundStyle(D.color.textSecondary)
+            timeCell
                 .frame(width: MeetingBoardMetrics.timeColumn, alignment: .leading)
-            Text("\(speaker.label):")
+            Text("\(label):")
                 .typeStyle(D.type.bodyEmphasis)
                 .foregroundStyle(speaker == .me ? D.color.textPrimary : D.color.textSecondary)
-                .frame(width: MeetingBoardMetrics.speakerColumn, alignment: .leading)
-            Text(text)
-                .typeStyle(D.type.body)
-                .italic(provisional)
-                .foregroundStyle(provisional ? D.color.textSecondary : D.color.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: speakerWidth, alignment: .leading)
+                .help(label)
+            VStack(alignment: .leading, spacing: D.space.xxs) {
+                Text(text)
+                    .typeStyle(D.type.body)
+                    .italic(provisional)
+                    .foregroundStyle(provisional ? D.color.textSecondary : D.color.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                if let note {
+                    HStack(alignment: .firstTextBaseline, spacing: D.space.xs) {
+                        Rectangle()
+                            .strokeBorder(D.color.alert, lineWidth: D.border.thin)
+                            .frame(width: MeetingBoardMetrics.tellTale, height: MeetingBoardMetrics.tellTale)
+                            .accessibilityHidden(true)
+                        Text("Check by ear: \(note)")
+                            .typeStyle(D.type.caption)
+                            .foregroundStyle(D.color.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(provisional ? "\(speaker.label), still speaking: \(text)" : "\(speaker.label): \(text)")
+        .accessibilityLabel(provisional ? "\(label), still speaking: \(text)" : "\(label): \(text)")
+        .accessibilityAddTraits(play == nil ? [] : .isButton)
+        .accessibilityAction(named: isPlaying ? "Stop" : "Play this line") { play?() }
+    }
+
+    @ViewBuilder private var timeCell: some View {
+        let stamp = Text(isPlaying ? "■ stop" : (time ?? "··:··"))
+            .typeStyle(D.type.counterSmall)
+            .foregroundStyle(isPlaying ? D.color.textPrimary : D.color.textSecondary)
+        if let play {
+            Button(action: play) { stamp }
+                .buttonStyle(.plain)
+                .help(isPlaying ? "Stop playing" : "Play this line from the recording")
+        } else {
+            stamp
+        }
+    }
+}
+
+/// One voice in the "Name speakers" list: play its first line, type its name, or say it is yours.
+private struct MeetingVoiceRow: View {
+    let voice: MeetingVoices.Voice
+    let name: String
+    let isPlaying: Bool
+    let canPlay: Bool
+    /// The render harness draws a `TextField` as a "prohibited" placeholder, so it prints text.
+    let unbounded: Bool
+    let actions: MeetingBoardActions
+
+    @State private var draft: String
+    @FocusState private var focused: Bool
+
+    init(voice: MeetingVoices.Voice, name: String, isPlaying: Bool, canPlay: Bool, unbounded: Bool, actions: MeetingBoardActions) {
+        self.unbounded = unbounded
+        self.voice = voice
+        self.name = name
+        self.isPlaying = isPlaying
+        self.canPlay = canPlay
+        self.actions = actions
+        self._draft = State(initialValue: name)
+    }
+
+    var body: some View {
+        HStack(spacing: D.space.sm) {
+            TapeButton(isPlaying ? "Stop" : "Play") { actions.playLine(voice.firstLine) }
+                .disabled(!canPlay)
+                .accessibilityLabel(isPlaying ? "Stop playing" : "Play the first line of speaker \(voice.letter)")
+            Text(voice.letter)
+                .typeStyle(D.type.bodyEmphasis)
+                .foregroundStyle(D.color.textSecondary)
+                .frame(width: MeetingBoardMetrics.timeColumn / 2, alignment: .center)
+                .help("Speaker \(voice.letter): \(voice.lineCount) \(voice.lineCount == 1 ? "line" : "lines")")
+            RecessedWell(fill: .list, inset: D.space.xs) {
+                if unbounded {
+                    Text(draft.isEmpty ? (voice.isMine ? "You" : "Name") : draft)
+                        .typeStyle(D.type.body)
+                        .foregroundStyle(draft.isEmpty ? D.color.textSecondary : D.color.textPrimary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField(voice.isMine ? "You" : "Name", text: $draft)
+                        .textFieldStyle(.plain)
+                        .typeStyle(D.type.body)
+                        .foregroundStyle(D.color.textPrimary)
+                        .focused($focused)
+                        .onSubmit(commit)
+                        .onChange(of: focused) { _, isFocused in
+                            if !isFocused { commit() }
+                        }
+                        .accessibilityLabel("Name for speaker \(voice.letter)")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            TapeButton("Me", isLatched: voice.isMine) { actions.setVoiceMine(voice.letter, !voice.isMine) }
+                .accessibilityLabel(voice.isMine ? "Speaker \(voice.letter) is me" : "Mark speaker \(voice.letter) as me")
+                .help("Marks this voice as yours. Edict guesses it from your microphone track.")
+        }
+    }
+
+    private func commit() {
+        guard draft.trimmingCharacters(in: .whitespacesAndNewlines) != name else { return }
+        actions.renameVoice(voice.letter, draft)
     }
 }
 

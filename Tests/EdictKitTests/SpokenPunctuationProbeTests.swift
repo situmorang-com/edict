@@ -99,4 +99,82 @@ struct SpokenPunctuationProbeTests {
         print(report)
         #expect(any)
     }
+
+    /// The second round: the commands the first round did not cover, to find what the engine leaves
+    /// as plain words — which is the only part a table of Edict's own would have to handle.
+    @Test("Less common command words, and attempts to say a command word literally")
+    func theLongTail() async throws {
+        let scratch = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("edict-punct-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let engine = SpeechEngine()
+        try await engine.prepare(localeIdentifier: "en-US")
+        try await engine.prepareSecondary(localeIdentifier: "id-ID")
+
+        let fixedEnglish: [String] = [
+            "Call me open parenthesis after lunch close parenthesis tomorrow",
+            "The range is ten dash twenty",
+            "It is a well hyphen known fact",
+            "And then dot dot dot nothing",
+            "And then ellipsis nothing",
+            "Bullet point buy milk new line bullet point call Budi",
+            "Email me at budi at sign contoso dot com",
+            "Use hashtag launch and slash help",
+            "Indent with tab key then type",
+            "Type the word comma here",
+            "Put a literal comma in the sentence",
+            "I said the word period out loud",
+            "This is the end of the line new line",
+            "All caps urgent then normal words",
+            "Fifty percent sign and ten dollars",
+            "Press return to continue",
+        ]
+        let fixedIndonesian: [String] = [
+            "Paragraf pertama. Paragraf baru. Paragraf kedua",
+            "Ini bagian satu paragraf baru ini bagian dua",
+            "Harganya lima titik dua sepuluh",
+            "Pertama titik koma kedua",
+            "Hubungi saya buka kurung setelah makan siang tutup kurung besok",
+            "Dia bilang tanda kutip ya tanda kutip",
+            "Dia bilang buka kutip ya tutup kutip",
+            "Sepuluh tanda hubung dua puluh",
+            "Lalu titik titik titik kosong",
+            "Tulis kata koma di sini",
+            "Ini akhir baris baris baru",
+            "Poin satu baris baru poin dua baris baru poin tiga",
+            "Ganti baris lalu lanjut",
+            "Enter lalu lanjut",
+        ]
+
+        var english = fixedEnglish
+        var indonesian = fixedIndonesian
+        // A further round without editing the lists: EDICT_PROBE_EN / EDICT_PROBE_ID, sentences
+        // separated by "|".
+        if let extra = ProcessInfo.processInfo.environment["EDICT_PROBE_EN"] {
+            english = extra.split(separator: "|").map(String.init)
+            indonesian = []
+        }
+        if let extra = ProcessInfo.processInfo.environment["EDICT_PROBE_ID"] {
+            indonesian = extra.split(separator: "|").map(String.init)
+        }
+
+        var report = "\n\nSPOKEN PUNCTUATION PROBE, LONG TAIL\n"
+        var any = false
+        for spoken in english {
+            let heard = try await Self.transcribe(
+                spoken, voice: "Samantha", engine: engine, locale: .primary, scratch: scratch)
+            any = any || !heard.isEmpty
+            report += "  en-US  said: \(spoken)\n         got : \(heard.debugDescription)\n"
+        }
+        for spoken in indonesian {
+            let heard = try await Self.transcribe(
+                spoken, voice: "Damayanti", engine: engine, locale: .secondary, scratch: scratch)
+            any = any || !heard.isEmpty
+            report += "  id-ID  said: \(spoken)\n         got : \(heard.debugDescription)\n"
+        }
+        print(report)
+        #expect(any)
+    }
 }

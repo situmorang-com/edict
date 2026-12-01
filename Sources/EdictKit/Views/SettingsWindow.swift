@@ -100,7 +100,7 @@ public struct SettingsWindow: View {
                 MeetingsSection(settings: model.settings)
                 RefineSection(model: model)
                 RefineSelectionSection(settings: model.settings)
-                ImportSection(settings: model.settings)
+                ImportSection(settings: model.settings, onWatchFolderChange: { model.refreshWatchFolder() })
                 DictionarySection(settings: model.settings, dictionary: model.dictionary)
                 LimitsSection(settings: model.settings, history: model.history)
                 EditRateSection(settings: model.settings, history: model.history)
@@ -608,6 +608,13 @@ private struct BehaviourSection: View {
                                     + "Names in your dictionary keep their capitals.")
                     .disabled(!settings.autoInject)
                     .opacity(settings.autoInject ? 1 : D.opacity.disabled)
+                RockerSwitch("Indonesian quote commands", isOn: bind(\.extraSpokenMarks),
+                             caption: "\"Buka kutip\" and \"tutup kutip\" become quotation marks. "
+                                    + "Commas, full stops and line breaks already work without a switch.")
+                RockerSwitch("Say \"literal\" to type a mark's name", isOn: bind(\.literalEscape),
+                             caption: "\"Literal comma\" types the word comma, not the mark. A phrase "
+                                    + "that really ends in the word \"literal\" is rewritten too, so "
+                                    + "this is off unless you need it.")
                 RockerSwitch("Wait for the app to read the paste", isOn: bind(\.restoreClipboardOnRead),
                              caption: "Puts your clipboard back once the app has taken the text, not "
                                     + "after a fixed delay. Slow apps then cannot paste the old clipboard.")
@@ -977,6 +984,11 @@ private struct MeetingsSection: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+
+                RockerSwitch("Leave out uh and um", isOn: Binding(
+                    get: { settings.removeFillers }, set: { settings.removeFillers = $0 }),
+                             caption: "Takes \"uh\", \"um\" and \"hmm\" out of meeting lines and imported "
+                                    + "transcripts. Dictation never has them.")
 
                 RockerSwitch("Accurate transcript after the call", isOn: Binding(
                     get: { settings.meetingAccuratePass }, set: { settings.meetingAccuratePass = $0 }),
@@ -1435,13 +1447,65 @@ private struct RefineSelectionSection: View {
 struct ImportSection: View {
 
     let settings: Settings
+    /// Called after the watch folder is chosen or cleared, so the watcher follows the setting.
+    var onWatchFolderChange: @MainActor () -> Void = {}
 
     /// Looked up when the pane is drawn, not at launch: the tool can be installed while Edict runs.
     private var whisperToolInstalled: Bool { MeetingTool.locate() != nil }
 
+    /// The folder as the user would recognise it: `~/Recordings`, not `/Users/…/Recordings`.
+    static func displayPath(_ path: String, home: String = NSHomeDirectory()) -> String {
+        path == home ? "~" : (path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path)
+    }
+
+    private var watchRow: some View {
+        VStack(alignment: .leading, spacing: D.space.sm) {
+            SilkscreenLabel("Watch a folder", weight: .tiny)
+                .silkscreenDecorative()
+            HStack(spacing: D.space.sm) {
+                RecessedWell(fill: .list, inset: D.space.xs) {
+                    Text(settings.watchFolderPath.map { Self.displayPath($0) } ?? "No folder")
+                        .typeStyle(D.type.body)
+                        .foregroundStyle(settings.watchFolderPath == nil ? D.color.textSecondary : D.color.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, D.space.xs)
+                }
+                TapeButton(settings.watchFolderPath == nil ? "Choose folder" : "Change") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.allowsMultipleSelection = false
+                    panel.canCreateDirectories = true
+                    panel.prompt = "Watch"
+                    panel.message = "Recordings that arrive in this folder from now on are transcribed."
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    settings.setWatchFolder(url)
+                    onWatchFolderChange()
+                }
+                if settings.watchFolderPath != nil {
+                    TapeButton("Stop") {
+                        settings.setWatchFolder(nil)
+                        onWatchFolderChange()
+                    }
+                    .accessibilityLabel("Stop watching the folder")
+                }
+            }
+            Text("A recording that arrives in this folder is transcribed and filed in History, with "
+                 + "the same settings as a file you drop on Edict. Files already in the folder when "
+                 + "you choose it are left alone.")
+                .typeStyle(D.type.explain)
+                .foregroundStyle(D.color.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var body: some View {
         PanelSurface("Import") {
             VStack(alignment: .leading, spacing: D.space.md) {
+                watchRow
+                SeamDivider(.horizontal)
                 RockerSwitch(
                     "Use Whisper with two readers for files",
                     isOn: Binding(
@@ -1834,7 +1898,37 @@ public enum DualLocaleFixtures {
             .padding(D.space.md)
         }
 
+        func laterPanels() -> some View {
+            let model = PreviewFixtures.model()
+            model.settings.watchFolderPath = NSHomeDirectory() + "/Recordings"
+            return VStack(alignment: .leading, spacing: D.space.md) {
+                BehaviourSection(model: model)
+                MeetingsSection(settings: model.settings)
+                ImportSection(settings: model.settings)
+            }
+            .padding(D.space.md)
+        }
+
+        func instructions(_ fingerprint: String?) -> some View {
+            let text = TextRefiner.instructionsText(for: .cleanUp, tone: .neutral)
+            return InsertedRefinement(
+                record: RefinementRecord(
+                    action: .cleanUp,
+                    text: "Send the revised quote to Northwind by Thursday.",
+                    duration: 1.1,
+                    instructionsFingerprint: fingerprint ?? CleanUpCheck.fingerprint(of: text)
+                ),
+                showsInstructions: true
+            )
+            .padding(D.space.md)
+        }
+
         return [
+            // Spoken marks, fillers and the watch folder, and the history pane's "what the model
+            // was told" — once as the true record and once where the wording has changed since.
+            sheet("settings-new-later", CGSize(width: S.column, height: 2_300), laterPanels()),
+            sheet("settings-new-instructions", CGSize(width: S.column, height: 1_500), instructions(nil)),
+            sheet("settings-new-instructions-changed", CGSize(width: S.column, height: 1_500), instructions("000000000000")),
             // The panels added for the comparison work, as shipped and with everything chosen. The
             // second has a remembered microphone that is unplugged, so its row's fallback shows.
             sheet("settings-new-defaults", CGSize(width: S.column, height: 1_800), newPanels { _ in }),
