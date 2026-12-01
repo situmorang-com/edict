@@ -38,6 +38,8 @@ README used to claim "no network round trip", which was simply wrong.
 | **Text at your cursor** | A verified fallback ladder. Every insertion is *confirmed*, never assumed |
 | **A dictionary you teach** | Two mechanisms at once: the engine is biased toward your terms, and a guaranteed correction pass runs afterwards |
 | **File transcription** | Drop in audio or video — m4a, mp3, wav, aiff, caf, **mp4, mov**. Batch queue, per-word timestamps, TXT/SRT/VTT export |
+| **Meetings** | Both sides of a call, an after-call Whisper pass with named speakers, and a play key on the lines the two readers disputed |
+| **Scriptable** | Three Shortcuts actions and a read-only `edict` command |
 | **Searchable history** | With the raw-versus-corrected diff, so you can see what the dictionary actually did |
 | **33 languages, 54 locales** | Including Indonesian and Malay |
 | **A real app** | Dock icon, app menu, resizable window, Settings on ⌘, and a menu-bar extra |
@@ -82,6 +84,26 @@ dictation never uses it.
 head. Live dictation uses ⇧⌥ to pick the second language per utterance. Imports can opt into a
 two-transcript scorer, off by default, which transcribes twice and keeps the better-scoring result — it
 helps when the *language* was wrong, and it does not help the far-field case above.
+
+## From a script or a shortcut
+
+Shortcuts lists three actions for Edict: **Get Last Dictation**, **Search Edict History** and
+**Transcribe Recording with Edict**. None of them opens the window.
+
+The same history is readable from a terminal. `edict` only reads, and never writes a file:
+
+```
+edict last              the most recent dictation
+edict list -n 20        the newest entries
+edict search invoice    entries containing every word
+edict meeting 3fa9      one meeting as Markdown
+```
+
+Every command takes `--json`. `scripts/build-app.sh install` links it into `~/.local/bin` when that
+folder exists.
+
+A **watch folder** (Settings → Import) transcribes any recording that arrives in it and files it in
+History. Files already there when you choose the folder are left alone.
 
 ## Clean it up afterwards, on-device
 
@@ -274,7 +296,8 @@ Sources/EdictKit/
   Design/    tokens, components, VU meter, waveform
   Views/     main window, history, dictionary, import, settings, permissions
   Support/   the shared os.Logger
-Sources/Edict/          thin launcher; calls EdictApp.main()
+Sources/Edict/          thin launcher; calls EdictApp.main(). Also the Shortcuts actions
+Sources/EdictCLI/       the read-only `edict` command
 Tests/EdictKitTests/    unit tests; `swift test list | wc -l` for the count
 docs/                   RECON.md, CONTRACTS.md, design system
 scripts/build-app.sh    swift build → stripped, signed, launchable .app

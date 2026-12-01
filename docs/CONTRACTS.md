@@ -506,6 +506,22 @@ are **engine**; `App/MeetingController.swift` is **app**; the `Meeting*` views a
 rules hold across them: a meeting's text never goes into `history.json` or a log (it lives in
 `<support>/meetings/<folder>/meeting.json`), and nothing records without the user's click.
 
+**Scripting, voices, marks and the watch folder** (2026-12-01) follow the same rule.
+`Data/FillerFilter.swift`, `Data/SpokenMarks.swift`, `Data/MeetingVoices.swift`,
+`Data/HistoryReader.swift` and `Data/EdictCommandLine.swift` are **data**, all pure;
+`Engine/WatchFolder.swift` is **engine**. Two things sit outside `EdictKit` on purpose:
+`Sources/Edict/Intents.swift`, because Shortcuts metadata is extracted from the app's own module,
+and `Sources/EdictCLI/main.swift`, the `edict` command. Three rules hold across them:
+
+- `HistoryReader` and everything built on it (the command, the two reading Shortcuts actions) only
+  read. They never create the support folder and never write `history.json`.
+- `MeetingRecord.accurateLines` is the after-call transcript and `lines` stays the live one;
+  readers use `bestLines`. A speaker's name is stored once, in `speakerNames`, keyed by the voice
+  letter, never written into the lines.
+- The sent instructions shown under a clean-up are rebuilt from the stored action and tone and
+  compared by fingerprint (`TextRefiner.SentInstructions`). The instruction text itself is still
+  not stored.
+
 A test file is owned by whoever owns the source it exercises. `Tests/EdictKitTests/` has no owner of
 its own.
 
@@ -677,7 +693,11 @@ public final class Settings {
 > | `suggestRulesFromEdits` | `true` — suggestions live in `AppModel.ruleSuggestions`, in memory only |
 > | `screenBiasing` | **`false`** |
 > | `mixedLanguageDictation` | **`false`** — the both-language reading of a dictation of 4 s or more |
-> | `appLanguageChoices`, `importRereadsSecondLanguage`, `watchFolderPath` | stored, **not yet read by anything and not shown in Settings** |
+> | `appLanguageChoices`, `importRereadsSecondLanguage` | stored, **not yet read by anything and not shown in Settings** |
+> | `watchFolderPath` / `watchFolderSince` | `nil` / the moment the folder was chosen — set together by `setWatchFolder(_:now:)`; only files added after `watchFolderSince` are imported |
+> | `removeFillers` | `true` — meeting lines and imported files only; a dictation is never filtered (RECON, "Fillers") |
+> | `extraSpokenMarks` | `true` — Indonesian "buka kutip" / "tutup kutip", the marks the engine leaves as words |
+> | `literalEscape` | **`false`** — it also rewrites a clause that really ends in the word "literal" |
 > | `meetingDetection` | `true` — only ever *offers* to record; nothing records without a click |
 > | `meetingIgnoredApps` | `[]` ("Don't ask for …") |
 > | `meetingChord` | `⌃⌥M` (`GlobalChord.meetingChoices`) — start or stop a meeting with all system audio |

@@ -1435,3 +1435,65 @@ uncaught Python exception never prints `[transcribe-meeting] error:`, the only l
 `MeetingTool.failureMessage` read. The tool is fixed and now prints that line for any crash; Edict
 now falls back to the crash's last line and the exit code, skipping the tool's own progress lines,
 which can name the file.
+
+## Fillers — which engine emits them (2026-12-01)
+
+Counted on this user's own stores, printing counts only. A filler is one of `uh um umm uhm er erm
+hmm hm mm` as a whole word.
+
+| Text | Engine | Words | Fillers |
+|---|---|---|---|
+| 103 live dictations (75 en-US, 28 id-ID) | `DictationTranscriber` | 2,690 | 0 |
+| 2 file imports | `DictationTranscriber` | 3,218 | 0 |
+| 1 file import | `SpeechTranscriber` | 2,986 | 107 |
+| 4 meetings, 1,497 lines, all en-US | `SpeechTranscriber` | 18,364 | 582 removed by `FillerFilter` |
+
+So the dictation engine already leaves hesitation out and the transcription engine does not, which
+is why `FillerFilter` runs on meeting lines and imported files and never on a dictation. Over the
+four meetings it changed 374 lines and emptied 25 that were nothing else; of what it left behind,
+none had a doubled space, a space before a mark or a sentence that lost its capital
+(`EDICT_FILLER_CORPUS=<meetings folder> swift test --filter FillerCorpus`). "Uh" was 483 of the
+total. "Like" (324), "you know" (34), "I mean" (33) and "oh" (33) were also counted and are left
+in: they are words that are sometimes fillers, and a rule cannot tell which.
+
+### Not verified
+
+- Indonesian. Every meeting on this Mac was transcribed as en-US, so the Indonesian list
+  (`em emm hmm mm`) is reasoned, not counted. `SpokenPunctuationProbeTests` shows the id-ID
+  dictation model keeping "eh" and "anu" from a synthetic voice, which is why both stay.
+- Nobody has read a filtered meeting against its recording.
+
+## Spoken punctuation — what the engine does by itself (2026-12-01)
+
+`EDICT_SPEECH_TESTS=1 swift test --filter SpokenPunctuationProbe`, M5 Pro, macOS 27. Synthetic
+voices (`say`, Samantha for en-US and Damayanti for id-ID) through `DictationTranscriber`. No human
+voice.
+
+**The engine converts these with no help**, in both languages: comma / koma, period / titik,
+question mark / tanda tanya, exclamation mark / tanda seru, new line / baris baru, new paragraph /
+paragraf baru (mid-utterance), open and close parenthesis / buka and tutup kurung, dash / tanda
+hubung, ellipsis / titik titik titik, slash / garis miring. English also: colon, semicolon, open and
+close quote, hashtag, underscore, asterisk, plus and equals sign, percent, and "all caps".
+
+**It leaves these as words**: id-ID "buka kutip", "tutup kutip", "tanda kutip", "tanda bintang",
+"ganti baris", "ganti paragraf"; en-US "bullet point", "tab key", "smiley face", "press return".
+
+**It mangles these**: id-ID "titik koma" came back `titik,` and once `.,`; "titik dua" between
+numbers came back as digits ("lima titik dua sepuluh" gave `5210`, "jam lima titik dua tiga puluh"
+gave `5: 30`); "tanda pagar" lost a word. en-US "at sign" and "dot dot dot" were misheard outright.
+
+**A mark's name cannot be said as a word.** "Type the word comma here" gave `Type the word, here`.
+With "literal" in front the engine still writes the mark, attached to that word: `literal,`
+`literal!` `literal.\n`, and id-ID `literal,` `literal.` `literal\n` `harfiah,`. Twice it left the
+name as words ("literal period", and "literal comma" misheard as "literal comment").
+
+What Edict builds on that (`SpokenMarks`): the Indonesian quote commands, on by default, and a
+"literal" escape that turns `literal,` back into "comma", off by default because a clause that
+really ends in the word "literal" is rewritten too. No table of Edict's own for the marks the
+engine already writes: it would write each one twice.
+
+### Not verified
+
+- A human voice, for any row above. A synthetic voice says a command word clearly and evenly.
+- Whether the engine attaches the mark to "literal" as consistently for a person as it did here.
+- Neither switch has been used in a real dictation.
