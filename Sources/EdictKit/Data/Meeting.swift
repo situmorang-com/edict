@@ -283,7 +283,8 @@ public struct MeetingBoardActions {
     public var notesNow: @MainActor () -> Void
     public var rename: @MainActor (String) -> Void
     public var revealFolder: @MainActor () -> Void
-    public var copyMarkdown: @MainActor () -> Void
+    /// Save the meeting as a Markdown file. Returns what happened, or nil when the user cancelled.
+    public var saveMarkdown: @MainActor () -> ActionReport?
     /// The board's MUTE ME key: stop or resume recording the user, whatever the call app says.
     public var toggleMuteMe: @MainActor () -> Void
     /// RECORD ME: record the user for this meeting even though the call app's mute state is unreadable.
@@ -295,7 +296,7 @@ public struct MeetingBoardActions {
         notesNow: @escaping @MainActor () -> Void = {},
         rename: @escaping @MainActor (String) -> Void = { _ in },
         revealFolder: @escaping @MainActor () -> Void = {},
-        copyMarkdown: @escaping @MainActor () -> Void = {},
+        saveMarkdown: @escaping @MainActor () -> ActionReport? = { nil },
         toggleMuteMe: @escaping @MainActor () -> Void = {},
         recordMeAnyway: @escaping @MainActor () -> Void = {}
     ) {
@@ -306,6 +307,6 @@ public struct MeetingBoardActions {
         self.notesNow = notesNow
         self.rename = rename
         self.revealFolder = revealFolder
-        self.copyMarkdown = copyMarkdown
+        self.saveMarkdown = saveMarkdown
     }
 }

@@ -324,11 +324,10 @@ public struct MeetingBoardView: View {
                 .help("Stops recording, writes the last pointers and the final summary, and saves.")
 
             case .finished, .failed:
-                ReportingButton("Copy Markdown", template: "Copy Markdown") {
-                    actions.copyMarkdown()
-                    return .done("Copied")
+                ReportingButton("Download Markdown", template: "Download Markdown") {
+                    actions.saveMarkdown()
                 }
-                .help("Copies the title, summary, pointers and transcript as Markdown.")
+                .help("Saves the title, summary, pointers and transcript as a Markdown file, named by date and title, in Downloads.")
 
                 TapeButton("Show in Finder", action: actions.revealFolder)
                     .help("Shows the meeting's folder: its audio tracks and meeting.json.")

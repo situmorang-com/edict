@@ -166,7 +166,7 @@ public enum TranscriptExport: Sendable {
         return f
     }()
 
-    private static func sanitizeForFilename(_ name: String) -> String {
+    static func sanitizeForFilename(_ name: String) -> String {
         // `/` is the path separator and `:` still is in the Finder's eyes; control characters would
         // produce a filename nobody can retype.
         let mapped = name.map { ch -> Character in

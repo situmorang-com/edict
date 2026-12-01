@@ -262,7 +262,25 @@ public final class MeetingStore {
 
     // MARK: - Markdown
 
-    /// The meeting as Markdown for "Copy as Markdown": title, date, duration, the summary, the cards
+    /// The name DOWNLOAD MARKDOWN offers: `<yyyy-MM-dd> <title>.md` in local time, so a folder of
+    /// them sorts by date and each still says which meeting it was. The app's name stands in for an
+    /// empty title, as it does in the Markdown's heading.
+    nonisolated public static func markdownFilename(for record: MeetingRecord, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let trimmed = record.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = TranscriptExport.sanitizeForFilename(trimmed.isEmpty ? record.app.displayName : trimmed)
+        // A leading dot would hide the file in Finder.
+        let visible = String(title.drop(while: { $0 == "." }))
+        let name = [formatter.string(from: record.startedAt), visible]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return name + ".md"
+    }
+
+    /// The meeting as Markdown for DOWNLOAD MARKDOWN: title, date, duration, the summary, the cards
     /// (points, decisions, actions as tasks), then the transcript as `[mm:ss] You: …`.
     nonisolated public static func markdown(_ record: MeetingRecord) -> String {
         markdown(record, timeZone: .current)

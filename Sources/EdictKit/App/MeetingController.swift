@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - MeetingController
 
@@ -438,10 +439,9 @@ public final class MeetingController {
                 guard let self, let state = self.live else { return }
                 NSWorkspace.shared.activateFileViewerSelecting([self.store.folder(for: state.record.id)])
             },
-            copyMarkdown: { [weak self] in
-                guard let state = self?.live else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(MeetingStore.markdown(state.record), forType: .string)
+            saveMarkdown: { [weak self] in
+                guard let state = self?.live else { return nil }
+                return MeetingMarkdownFile.save(state.record)
             },
             toggleMuteMe: { [weak self] in self?.toggleMuteMe() },
             recordMeAnyway: { [weak self] in self?.recordMeAnyway() }
@@ -681,4 +681,37 @@ final class MeetingWindows {
 final class MeetingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+// MARK: - Markdown file
+
+/// DOWNLOAD MARKDOWN: a save panel opened on Downloads with the meeting's name filled in, so one
+/// Return saves it. A panel rather than a silent write to `~/Downloads` because the panel is what
+/// grants the folder — a direct write would raise the Downloads privacy prompt, and a "Don't Allow"
+/// there would fail every save after it with nothing on screen to say why.
+enum MeetingMarkdownFile {
+
+    @MainActor
+    static func save(_ record: MeetingRecord) -> ActionReport? {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        panel.nameFieldStringValue = MeetingStore.markdownFilename(for: record)
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return write(record, to: url)
+    }
+
+    /// The write on its own, so a refused destination can be tested without a panel.
+    static func write(_ record: MeetingRecord, to url: URL) -> ActionReport {
+        do {
+            try Data(MeetingStore.markdown(record).utf8).write(to: url, options: .atomic)
+            Log.data.info("Saved a meeting as Markdown.")
+            return .done("Saved")
+        } catch {
+            Log.data.error("Could not save the meeting's Markdown: \(error.localizedDescription, privacy: .public)")
+            return .failed("Not saved")
+        }
+    }
 }

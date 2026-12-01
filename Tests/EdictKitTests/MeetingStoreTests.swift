@@ -67,6 +67,35 @@ struct MeetingStoreTests {
         #expect(MeetingStore.folderName(for: r, timeZone: TimeZone(identifier: "UTC")!) == "2026-11-30 1405 3f2a9c1b")
     }
 
+    @Test("The Markdown file is named by local date and title")
+    func markdownFilename() {
+        let utc = TimeZone(identifier: "UTC")!
+        let start = 1_796_047_500.0 // 2026-11-30 14:05 UTC
+        #expect(MeetingStore.markdownFilename(for: record(title: "Contoso weekly", startedAt: start), timeZone: utc)
+            == "2026-11-30 Contoso weekly.md")
+        // Separators become dashes, so the name cannot point into another folder.
+        #expect(MeetingStore.markdownFilename(for: record(title: "Q4 / Northwind: pricing", startedAt: start), timeZone: utc)
+            == "2026-11-30 Q4 - Northwind- pricing.md")
+        // An empty title falls back to the app, as the Markdown's heading does.
+        #expect(MeetingStore.markdownFilename(for: record(title: "  ", startedAt: start), timeZone: utc)
+            == "2026-11-30 \(MeetingApp.zoom.displayName).md")
+        // A leading dot would hide the file.
+        #expect(MeetingStore.markdownFilename(for: record(title: ".hidden", startedAt: start), timeZone: utc)
+            == "2026-11-30 hidden.md")
+    }
+
+    @Test("Saving the Markdown writes exactly the Markdown, and a refused folder reports a fault")
+    func markdownWrite() throws {
+        let dir = try makeDirectory()
+        let r = record()
+        let url = dir.appendingPathComponent(MeetingStore.markdownFilename(for: r))
+        #expect(MeetingMarkdownFile.write(r, to: url) == .done("Saved"))
+        #expect(try String(contentsOf: url, encoding: .utf8) == MeetingStore.markdown(r))
+
+        let missing = dir.appendingPathComponent("not-there/meeting.md")
+        #expect(MeetingMarkdownFile.write(r, to: missing).isFault)
+    }
+
     @Test("A folder created before the first save is the one the save uses, and is findable by id")
     func createThenSave() throws {
         let dir = try makeDirectory()
