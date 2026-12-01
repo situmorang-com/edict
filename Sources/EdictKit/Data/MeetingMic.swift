@@ -172,3 +172,70 @@ public struct MicHoldingBuffer<Payload> {
 }
 
 extension MicHoldingBuffer: Sendable where Payload: Sendable {}
+
+// MARK: - A microphone that delivers only silence
+
+/// Notices when the meeting microphone delivers nothing but digital silence, and says when to
+/// reopen it.
+///
+/// Measured on 2026-12-01 (RECON, "Microphone silenced by a WhatsApp call"): while WhatsApp held
+/// the built-in microphone with Apple's voice processing, Edict's own engine kept receiving
+/// buffers, but every sample was zero, for the whole 15-minute call. A real microphone is never
+/// that quiet — its own noise sits tens of decibels above `floor` even in a silent room — so a run of
+/// buffers below it means the device is handing Edict nothing, not that the user is quiet.
+///
+/// Pure value; the recorder holds it under a lock, feeds it each buffer's peak from the tap, and
+/// asks it once a second whether to reopen the microphone.
+struct MicSilenceWatch: Sendable, Hashable {
+    /// About −100 dBFS. The silenced track measured below −90 dB; speech and room noise are far above.
+    static let floor: Float = 1e-5
+    /// How long the microphone must deliver only silence before it is reopened.
+    static let restartAfter: Double = 10
+    /// The shortest gap between two reopenings, so a microphone that stays silent (a hardware mute
+    /// switch, another app that never lets go) is retried calmly rather than in a loop.
+    static let retryEvery: Double = 30
+
+    /// Meeting seconds of the last buffer with real sound, or of the last (re)open.
+    private(set) var lastSound: Double
+    private var lastRestart: Double?
+    /// How many times the microphone has been reopened for silence.
+    private(set) var restarts = 0
+    /// True from the first reopening until real sound arrives again.
+    private(set) var flagged = false
+
+    init(openedAt: Double) { lastSound = openedAt }
+
+    /// The microphone was (re)opened at `seconds` — after a pause, a device change or a restart.
+    /// Silence before it does not count.
+    mutating func opened(at seconds: Double) { lastSound = max(lastSound, seconds) }
+
+    /// One buffer's peak. Returns true when this is the first real sound after the microphone was
+    /// flagged, so the owner can clear the warning it showed.
+    mutating func heard(peak: Float, at seconds: Double) -> Bool {
+        guard peak >= Self.floor else { return false }
+        lastSound = max(lastSound, seconds)
+        guard flagged else { return false }
+        flagged = false
+        return true
+    }
+
+    /// Ask at `now` whether the microphone should be reopened. A yes is recorded as a restart and
+    /// starts the silence count again.
+    mutating func shouldRestart(now: Double) -> Bool {
+        guard now - lastSound >= Self.restartAfter else { return false }
+        if let lastRestart, now - lastRestart < Self.retryEvery { return false }
+        lastRestart = now
+        restarts += 1
+        flagged = true
+        lastSound = now
+        return true
+    }
+
+    /// The loudest sample in the first channel of a float buffer, 0 for anything else.
+    static func peak(of samples: UnsafePointer<Float>?, count: Int) -> Float {
+        guard let samples, count > 0 else { return 0 }
+        var peak: Float = 0
+        for i in 0..<count { peak = max(peak, abs(samples[i])) }
+        return peak
+    }
+}

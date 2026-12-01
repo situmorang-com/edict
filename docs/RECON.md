@@ -1407,3 +1407,31 @@ after a line from 08:31 — lines are now inserted by start time (`MeetingLine.i
 was 7 min 32 s because a track that ends muted was never padded — tracks are now padded to the
 meeting's end at stop. The meeting's call audio was recovered at the right speed with
 `asetrate=32000,aresample=16000` (553.98 s).
+
+
+### Microphone silenced by a WhatsApp call (2026-12-01)
+
+A 16 min 36 s meeting started by hand 7 s into a WhatsApp call produced a `me.m4a` that is digital
+silence (below −90 dB) from 0 to 899 s; the whole track averages −61 dB, peaking at −15 dB only after
+the call ended. The system log shows WhatsApp opening the built-in microphone with Apple's voice
+processing at the call's start and releasing it at its end, one second before real audio reached
+Edict. Edict's own engine (voice processing off) kept receiving buffers throughout — every sample
+zero. No permission error, no Bluetooth device. Follow-the-mute did not apply: a meeting started by
+hand is "other".
+
+- **Watch:** `MicSilenceWatch` takes each tap buffer's peak; 10 s with nothing above 1e-5 (≈ −100 dBFS)
+  reopens the microphone, at most every 30 s, and the board shows why. Every second reopening flips
+  voice processing, the mode WhatsApp held the device in.
+- **Not verified:** whether a reopened engine — with or without voice processing — gets real audio
+  while WhatsApp still holds the microphone. Needs a live WhatsApp call. If neither does, the warning
+  at least says the user's side is missing, during the call rather than after it.
+
+### The after-call Whisper pass "gave no reason" (2026-12-01)
+
+The same meeting's accurate pass failed with "it gave no reason". Reproduced by running
+`transcribe-meeting` as Edict does: both models and speaker detection finished, then the tool's
+Python crashed writing `transcript.json` (a loop variable shadowed the parsed arguments). An
+uncaught Python exception never prints `[transcribe-meeting] error:`, the only line
+`MeetingTool.failureMessage` read. The tool is fixed and now prints that line for any crash; Edict
+now falls back to the crash's last line and the exit code, skipping the tool's own progress lines,
+which can name the file.

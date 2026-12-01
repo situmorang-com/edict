@@ -326,13 +326,26 @@ public struct MeetingTool: Sendable, Hashable {
     }
 
     /// The tool's own explanation of a failure: the text after its last "error:".
-    static func failureMessage(fromOutput output: String) -> String {
+    ///
+    /// A crash in the tool's Python never prints that marker, so without it the answer is the
+    /// crash's own last line (a Python exception says what broke) and the exit code — never "no
+    /// reason", which left a crashed run looking like a mystery. The tool's own progress lines are
+    /// skipped: they can name the file.
+    static func failureMessage(fromOutput output: String, status: Int32? = nil) -> String {
         let marker = "[\(commandName)] error: "
         if let range = output.range(of: marker, options: .backwards) {
-            let message = output[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = output[range.upperBound...]
+                .split(separator: "\n", omittingEmptySubsequences: true).first
+                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
             if !message.isEmpty { return message }
         }
-        return "it gave no reason"
+        let code = status.map { " (exit code \($0))" } ?? ""
+        let last = output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty && !$0.hasPrefix("[\(commandName)]") }
+        guard let last else { return "the tool quit\(code) without saying why" }
+        let clipped = last.count > 200 ? String(last.prefix(200)) + "…" : last
+        return "the tool crashed\(code) — \(clipped)"
     }
 
     /// Run the whole method over one file.
@@ -393,7 +406,7 @@ public struct MeetingTool: Sendable, Hashable {
 
         try Task.checkCancellation()
         guard status == 0 else {
-            throw MeetingToolError.failed(Self.failureMessage(fromOutput: output))
+            throw MeetingToolError.failed(Self.failureMessage(fromOutput: output, status: status))
         }
 
         let resultURL = folder.appendingPathComponent("transcript.json")

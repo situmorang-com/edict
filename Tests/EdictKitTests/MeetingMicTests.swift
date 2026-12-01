@@ -123,3 +123,68 @@ struct MicHoldingBufferTests {
         #expect(hold.heldCount == 0)
     }
 }
+
+@Suite("A microphone that delivers only silence")
+struct MicSilenceWatchTests {
+
+    @Test("Ten seconds of digital silence asks for the microphone to be reopened")
+    func silenceRestarts() {
+        var watch = MicSilenceWatch(openedAt: 0)
+        for second in stride(from: 0.0, through: 9.5, by: 0.1) {
+            _ = watch.heard(peak: 0, at: second)
+            let r1 = watch.shouldRestart(now: second)
+            #expect(!r1)
+        }
+        let r2 = watch.shouldRestart(now: 10)
+        #expect(r2)
+        #expect(watch.restarts == 1)
+        #expect(watch.flagged)
+    }
+
+    @Test("A quiet room is not silence: low real noise keeps the microphone open")
+    func quietRoomIsNotSilence() {
+        var watch = MicSilenceWatch(openedAt: 0)
+        for second in stride(from: 0.0, through: 60, by: 0.1) {
+            _ = watch.heard(peak: 0.0003, at: second)  // about −70 dBFS
+            let r3 = watch.shouldRestart(now: second)
+            #expect(!r3)
+        }
+    }
+
+    @Test("A microphone that stays silent is retried every 30 s, not in a loop")
+    func retriesCalmly() {
+        var watch = MicSilenceWatch(openedAt: 0)
+        let r4 = watch.shouldRestart(now: 10)
+        #expect(r4)
+        let r5 = watch.shouldRestart(now: 20)
+        #expect(!r5)
+        let r6 = watch.shouldRestart(now: 39)
+        #expect(!r6)
+        let r7 = watch.shouldRestart(now: 40)
+        #expect(r7)
+        #expect(watch.restarts == 2)
+    }
+
+    @Test("Sound after a reopening clears the warning, once")
+    func soundClearsTheFlag() {
+        var watch = MicSilenceWatch(openedAt: 0)
+        let r8 = watch.shouldRestart(now: 10)
+        #expect(r8)
+        let r9 = watch.heard(peak: 0, at: 11)
+        #expect(!r9)
+        let r10 = watch.heard(peak: 0.2, at: 12)
+        #expect(r10)
+        let r11 = watch.heard(peak: 0.2, at: 13)
+        #expect(!r11)
+        #expect(!watch.flagged)
+    }
+
+    @Test("The peak is the loudest sample, either sign")
+    func peak() {
+        let samples: [Float] = [0.1, -0.5, 0.25]
+        samples.withUnsafeBufferPointer { buffer in
+            #expect(MicSilenceWatch.peak(of: buffer.baseAddress, count: buffer.count) == 0.5)
+        }
+        #expect(MicSilenceWatch.peak(of: nil, count: 4) == 0)
+    }
+}

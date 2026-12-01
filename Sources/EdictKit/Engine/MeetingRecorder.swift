@@ -863,6 +863,11 @@ public actor MeetingRecorder {
     /// mutex rather than actor state.
     private let micHold: OSAllocatedUnfairLock<MicHoldingBuffer<HeldMicBuffer>>
     private var liveTask: Task<Void, Never>?
+    /// Watches the microphone for digital silence. Fed from the tap callback, hence the lock.
+    private let micSilence = OSAllocatedUnfairLock(initialState: MicSilenceWatch(openedAt: 0))
+    /// Whether the microphone runs through voice processing now. Starts as `echoCancellation`; a
+    /// silent microphone is reopened with it flipped every second attempt (`checkMicSilence`).
+    private var micVoiceProcessing: Bool
     private var reportedLive: [MeetingSpeaker: Bool] = [:]
     /// The call app had no audio process yet when the meeting started. Its track is open and the
     /// tap is retried every `waitingRetry` until it appears — a meeting started a moment before
@@ -889,6 +894,7 @@ public actor MeetingRecorder {
         self.folder = folder
         self.clock = MeetingUptimeClock(startedAt: startedAt)
         self.echoCancellation = echoCancellation
+        self.micVoiceProcessing = echoCancellation
         self.onEvent = onEvent
     }
 
@@ -999,8 +1005,11 @@ public actor MeetingRecorder {
         switch speaker {
         case .me:
             let mic = MeetingMicrophone()
+            let silence = micSilence
+            let onEvent = self.onEvent
+            silence.withLock { $0.opened(at: clock.now()) }
             try mic.start(
-                voiceProcessing: echoCancellation,
+                voiceProcessing: micVoiceProcessing,
                 onConfigurationChange: { [weak self] in
                     // Never rebuild inside the handler: AVAudioEngine's own queue would deadlock on
                     // its teardown (RECON §18). Bounce to the actor.
@@ -1008,6 +1017,12 @@ public actor MeetingRecorder {
                 },
                 onBuffer: { [micHold] buffer, host in
                     let at = clock.seconds(hostTime: host)
+                    let peak = MicSilenceWatch.peak(
+                        of: buffer.floatChannelData?[0], count: Int(buffer.frameLength))
+                    if silence.withLock({ $0.heard(peak: peak, at: at) }) {
+                        onEvent(.problem(.me, nil))
+                        Log.audio.info("meeting microphone has sound again after a silent stretch")
+                    }
                     let held = HeldMicBuffer(buffer: buffer, meetingSeconds: at)
                     let ready = micHold.withLock { $0.push(held, at: at) }
                     for held in ready { track.append(held.buffer, meetingSeconds: held.meetingSeconds) }
@@ -1081,6 +1096,34 @@ public actor MeetingRecorder {
         }
     }
 
+    // MARK: A silent microphone
+
+    static let silentMicSentence = "Your microphone is giving Edict only silence — another app, such "
+        + "as a WhatsApp call, may be holding it. Edict reopened it and keeps trying; your side may be "
+        + "missing from this stretch of the recording."
+
+    /// Reopen a microphone that has delivered only digital silence for `MicSilenceWatch.restartAfter`.
+    ///
+    /// The first reopening keeps the current settings; every second one flips voice processing, the
+    /// mode a call app holds the microphone in. Whether either brings the sound back while another app
+    /// holds the microphone is **not measured** — it needs a live WhatsApp call.
+    private func checkMicSilence() {
+        guard microphone != nil, let track = tracks[.me] else { return }
+        let now = clock.now()
+        guard micSilence.withLock({ $0.shouldRestart(now: now) }) else { return }
+        let attempt = micSilence.withLock { $0.restarts }
+        micVoiceProcessing = attempt.isMultiple(of: 2) ? !echoCancellation : echoCancellation
+        onEvent(.problem(.me, Self.silentMicSentence))
+        microphone?.stop()
+        microphone = nil
+        do {
+            try startSource(for: .me, track: track)
+            Log.audio.info("meeting microphone reopened after silence, attempt \(attempt, privacy: .public), voice processing \(self.micVoiceProcessing, privacy: .public)")
+        } catch {
+            onEvent(.problem(.me, Self.sentence(for: error, speaker: .me)))
+        }
+    }
+
     // MARK: Liveness
 
     private func startLivenessPoll() {
@@ -1097,6 +1140,7 @@ public actor MeetingRecorder {
 
     private func pollLiveness() {
         guard !paused, !stopped else { return }
+        checkMicSilence()
         if waitingForCall, tap == nil, let track = tracks[.others],
            Date().timeIntervalSince(lastCallAttempt) >= Self.waitingRetry {
             lastCallAttempt = Date()

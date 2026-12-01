@@ -332,6 +332,30 @@ struct MeetingToolTests {
         }
     }
 
+    @Test("A tool that crashes without its error line is reported with the crash and the exit code")
+    func reportsACrash() async throws {
+        let tool = try fakeTool("""
+            echo "[transcribe-meeting] sample.m4a: 0:00:30 long"
+            echo "Traceback (most recent call last):" >&2
+            echo "AttributeError: 'float' object has no attribute 'language'" >&2
+            exit 1
+            """)
+        defer { try? FileManager.default.removeItem(at: tool.executable.deletingLastPathComponent()) }
+
+        await #expect(throws: MeetingToolError.failed(
+            "the tool crashed (exit code 1) — AttributeError: 'float' object has no attribute 'language'"
+        )) {
+            _ = try await tool.run(audio: URL(fileURLWithPath: "/tmp/sample.m4a"), language: "en")
+        }
+    }
+
+    @Test("A failure that prints nothing but progress says so, and never repeats a line naming the file")
+    func silentFailure() {
+        let output = "[transcribe-meeting] Contoso call.m4a: 0:00:30 long\n\n"
+        #expect(MeetingTool.failureMessage(fromOutput: output, status: 9)
+            == "the tool quit (exit code 9) without saying why")
+    }
+
     @Test("A tool that exits cleanly without a result is an error, not an empty transcript")
     func missingResultIsAnError() async throws {
         let tool = try fakeTool("exit 0")
