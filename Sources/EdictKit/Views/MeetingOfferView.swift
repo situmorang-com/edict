@@ -20,8 +20,18 @@ enum MeetingOfferMetrics {
 ///
 /// Content only: the app layer hosts it in a non-activating `NSPanel`, so it never takes focus
 /// away from the call. Matte black plastic and a bezel radius, like the HUD and the refine popup.
-/// The lamp is drawn *off*, deliberately: the panel's one job besides the question is to say that
-/// nothing is recording yet, and a dead lamp says it before the sentence does.
+///
+/// ## Where the red is
+///
+/// The panel's one lamp sits on the RECORD key and is *armed*: the slow breath that everywhere
+/// else in Edict means "ready, waiting for you". That is what draws the eye to the answer the
+/// panel is asking for. It is not red lettering and it does not blink, for two reasons that are
+/// both rules of the design system: red belongs to the record lamp alone, and a hard red blink is
+/// what every recorder uses for "recording now" — the one thing this panel must not say, since
+/// nothing is recording yet. The header carries no lamp, so the panel still has exactly one.
+///
+/// "Don't ask for …" is small print, not a key. It is the answer least often wanted and the only
+/// one that changes a setting, so it should be findable and never the largest thing on the panel.
 public struct MeetingOfferView: View {
 
     private let app: MeetingApp
@@ -42,7 +52,7 @@ public struct MeetingOfferView: View {
     }
 
     public var body: some View {
-        MeetingFloatingPanel(label: "Meeting", lamp: .off) {
+        MeetingFloatingPanel(label: "Meeting", lamp: nil) {
             RecessedWell(fill: .list, inset: D.space.wellInset) {
                 VStack(alignment: .leading, spacing: D.space.xxs) {
                     Text("Record this \(callNoun)?")
@@ -59,8 +69,10 @@ public struct MeetingOfferView: View {
             HStack(spacing: D.space.sm) {
                 TapeButton(role: .record, minWidth: D.size.buttonHeight * 4, action: onRecord) {
                     HStack(spacing: D.space.xs) {
-                        Image(systemName: "record.circle")
-                            .font(.system(size: 10, weight: .bold))
+                        // The deck's full-size lamp, not the compact one the HUD uses: on a
+                        // panel in the corner of a screen it is the only thing that moves.
+                        RecordLamp(.armed)
+                            .accessibilityHidden(true)
                         Text("Record")
                     }
                 }
@@ -69,7 +81,7 @@ public struct MeetingOfferView: View {
                 Spacer(minLength: 0)
             }
 
-            TapeButton("Don't ask for \(app.displayName)", action: onNeverForApp)
+            MeetingOfferSmallPrint("Don't ask for \(app.displayName)", action: onNeverForApp)
                 .help("Edict will stop offering to record when \(app.displayName) starts a call. "
                       + "Recording by hand still works.")
         }
@@ -84,6 +96,46 @@ public struct MeetingOfferView: View {
         case .other: "meeting"
         default: "\(app.displayName) call"
         }
+    }
+}
+
+// MARK: - Small print
+
+/// A sentence that can be clicked: caption type, underlined, no cap and no seat.
+///
+/// Drawn on the panel's plastic, which is dark in both appearances, so the ink is `displayInk`.
+/// It rests at `ghost` and comes up to full on hover, the way a dimmed readout does. The hit area
+/// is taller than the text (`minHeight`), because an 11 pt line is too small a target to aim at
+/// in the corner of a screen during a call.
+private struct MeetingOfferSmallPrint: View {
+    private let title: String
+    private let action: () -> Void
+
+    @Environment(\.edictIncreasedContrast) private var increasedContrast
+    @State private var isHovering = false
+
+    /// The hit area's height. The text itself is about 14.
+    static let minHeight: CGFloat = 22
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .typeStyle(D.type.caption)
+                .underline()
+                .foregroundStyle(D.color.displayInk)
+                .opacity(isHovering || increasedContrast ? 1 : D.opacity.ghost)
+                .lineLimit(1)
+                .frame(minHeight: Self.minHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .animation(D.motion.release, value: isHovering)
     }
 }
 
@@ -159,14 +211,15 @@ public struct MeetingEndedView: View {
 /// the content, at the HUD's width.
 private struct MeetingFloatingPanel<Content: View>: View {
     let label: String
-    let lamp: RecordLamp.Mode
+    /// The lamp beside the name, or nil when the content carries the panel's lamp itself.
+    let lamp: RecordLamp.Mode?
     @ViewBuilder let content: Content
 
     var body: some View {
         PanelSurface(material: .plastic, radius: D.radius.bezel, inset: D.space.panelInset) {
             VStack(alignment: .leading, spacing: D.space.sm) {
                 HStack(spacing: D.space.xs) {
-                    RecordLamp(lamp, fitting: .compact)
+                    if let lamp { RecordLamp(lamp, fitting: .compact) }
                     SilkscreenLabel(label, weight: .heading, ruled: true)
                         .silkscreenDecorative()
                 }
@@ -178,6 +231,10 @@ private struct MeetingFloatingPanel<Content: View>: View {
         // The shadow needs room inside the window, which is borderless and exactly the panel's size.
         .padding(D.space.xs)
         .frame(width: MeetingOfferMetrics.panelWidth)
+        // A non-activating panel is never the key window, and lamps drop to `ghost` in a window
+        // that is not frontmost (spec §0.3). That rule is for a window the user has left; this
+        // one is in front of them by design, so its lamp is told it is.
+        .environment(\.controlActiveState, .key)
         .accessibilityElement(children: .contain)
     }
 }
