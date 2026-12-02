@@ -65,7 +65,7 @@ public enum MeetingVoices {
         let othersLive = live.filter { $0.speaker == .others }
         var out: [MeetingLine] = []
         for turn in transcript.lines {
-            var text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = withoutMarkers(turn.text)
             if let localeIdentifier { text = FillerFilter.strip(text, localeIdentifier: localeIdentifier).text }
             guard !text.isEmpty else { continue }
 
@@ -83,6 +83,13 @@ public enum MeetingVoices {
             ))
         }
         return out.sorted { $0.start < $1.start }
+    }
+
+    /// A turn's text without the speaker-change marker Whisper sometimes writes into the words
+    /// themselves: a real call's transcript held "NEW SPEAKER: Sorry, …" as if it had been said.
+    static func withoutMarkers(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\s*(NEW SPEAKER|SPEAKER \d+)\s*:\s*|\s*>>+\s*"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The flags that mean "a person should listen to this", as one sentence. A line the tool only

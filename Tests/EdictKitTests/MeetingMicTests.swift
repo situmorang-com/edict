@@ -48,10 +48,13 @@ struct MeetingMicPolicyTests {
         #expect(MeetingMicPolicy.status(app: "Zoom", call: .live, mutedInEdict: false, recordWhenUnsure: false) == .recording)
     }
 
-    @Test("Unreadable mute state: not recorded unless the user asked")
+    @Test("Unreadable mute state: recorded, and the board says so")
     func unsure() {
-        #expect(MeetingMicPolicy.status(app: "Teams", call: .unknown, mutedInEdict: false, recordWhenUnsure: false)
-                == .unsure(app: "Teams"))
+        let status = MeetingMicPolicy.status(app: "Teams", call: .unknown, mutedInEdict: false, recordWhenUnsure: false)
+        #expect(status == .unsure(app: "Teams"))
+        #expect(status.isRecording)
+        #expect(status.sentence?.contains("recording you") == true)
+        #expect(!MeetingMicStatus.mutedInCall(app: "Teams").isRecording && !MeetingMicStatus.mutedInEdict.isRecording)
         #expect(MeetingMicPolicy.status(app: "Teams", call: .unknown, mutedInEdict: false, recordWhenUnsure: true)
                 == .recording)
     }
@@ -69,7 +72,7 @@ struct MeetingMicPolicyTests {
 
     @Test("Every not-recording status says so in a sentence")
     func sentences() {
-        let statuses: [MeetingMicStatus] = [.mutedInCall(app: "Zoom"), .mutedInEdict, .unsure(app: "Teams")]
+        let statuses: [MeetingMicStatus] = [.mutedInCall(app: "Zoom"), .mutedInEdict]
         for status in statuses {
             #expect(status.sentence?.contains("not recording you") == true)
         }

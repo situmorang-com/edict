@@ -51,7 +51,7 @@ struct CallAudioRateTests {
         return corrections
     }
 
-    @Test("A wrong label is caught within one window and snapped to the real rate")
+    @Test("A wrong label is caught within two windows and snapped to the real rate")
     func catchesTheHalfSpeedBug() {
         var watch = CallAudioTap.RateWatch(claimed: 48_000)
         let corrections = run(&watch, actualRate: 96_000, seconds: 5)
@@ -74,11 +74,22 @@ struct CallAudioRateTests {
         var watch = CallAudioTap.RateWatch(claimed: 48_000)
         let clock = HostClock()
         #expect(run(&watch, actualRate: 48_000, seconds: 5, clock: clock).isEmpty)
-        // The window that straddles the change is a blend of the two rates; by the next one it is
-        // clean. So the change is followed within two windows, and exactly once.
-        #expect(run(&watch, actualRate: 24_000, seconds: 6, clock: clock).last == 24_000)
-        #expect(run(&watch, actualRate: 44_100, seconds: 6, clock: clock).last == 44_100)
+        // The window that straddles the change is a blend of the two rates; the two after it are
+        // clean and agree. So the change is followed within three windows.
+        #expect(run(&watch, actualRate: 24_000, seconds: 9, clock: clock).last == 24_000)
+        #expect(run(&watch, actualRate: 44_100, seconds: 9, clock: clock).last == 44_100)
         #expect(watch.claimed == 44_100)
+    }
+
+    @Test("One short window, as when a call ends part-way through it, changes nothing")
+    func oneOddWindow() {
+        var watch = CallAudioTap.RateWatch(claimed: 96_000)
+        let clock = HostClock()
+        #expect(run(&watch, actualRate: 96_000, seconds: 5, clock: clock).isEmpty)
+        // Frames arrive at half the rate for a little over one window, then as before.
+        #expect(run(&watch, actualRate: 48_000, seconds: 2.5, clock: clock).isEmpty)
+        #expect(run(&watch, actualRate: 96_000, seconds: 6, clock: clock).isEmpty)
+        #expect(watch.claimed == 96_000)
     }
 
     @Test("Nothing is decided before a whole window has passed")

@@ -208,7 +208,9 @@ public struct MeetingNotes: Codable, Sendable, Hashable {
         case accurate
     }
 
-    /// Two or three sentences: what the meeting was about and what came of it.
+    /// The meeting's key points, one to a line: the few things that matter most, most important
+    /// first. Notes written before 2026-12-03 hold two or three sentences of prose here instead;
+    /// ``highlights`` reads both.
     public var overview: String
     public var topics: [MeetingTopic]
     public var decisions: [String]
@@ -233,12 +235,37 @@ public struct MeetingNotes: Codable, Sendable, Hashable {
         overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && topics.isEmpty && decisions.isEmpty && followUps.isEmpty
     }
+
+    /// The overview as the bullets a reader is shown: its lines, or — for an overview written as
+    /// prose — its sentences.
+    public var highlights: [String] {
+        let lines = overview.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.count > 1 ? lines : MeetingOutline.sentences(in: overview.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// The overview as one line of prose, each point closed with a full stop: what a list row and
+    /// `MeetingRecord.summary` hold.
+    public var overviewLine: String {
+        highlights.map { point in
+            guard let last = point.last, !".!?".contains(last) else { return point }
+            return point + "."
+        }.joined(separator: " ")
+    }
+
+    /// Key points as an overview: one to a line.
+    public static func overview(from points: [String]) -> String {
+        points.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 /// Where the after-call accurate pass stands.
 public enum MeetingAccuratePass: Codable, Sendable, Hashable {
     /// Not asked for, or the tool is not installed.
     case none
+    /// Asked for, and waiting its turn: a recording is running, or another meeting's pass is.
+    case waiting
     case running
     /// Finished; the file name of its transcript inside the meeting folder.
     case done(file: String)
@@ -313,6 +340,18 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
 
     public var duration: TimeInterval? { endedAt.map { $0.timeIntervalSince(startedAt) } }
     public var wordCount: Int { lines.reduce(0) { $0 + $1.wordCount } }
+
+    /// The fewest lines of the others a meeting must hold before a missing "You" means anything.
+    public static let mySideMissingAfter = 5
+
+    /// Whether nothing the user said is in this meeting: the others were written down and not one
+    /// line is the user's own. Either they never spoke unmuted, or the microphone gave nothing — as
+    /// on the three WhatsApp calls of 2026-12-01 and 02 (RECON, "The microphone during a call
+    /// that uses voice processing"). The board says so, because notes written from half a
+    /// conversation read as if they were the whole of it.
+    public var mySideMissing: Bool {
+        lines.count >= Self.mySideMissingAfter && !lines.contains { $0.speaker == .me }
+    }
 }
 
 // MARK: - Live state, observed by the board
@@ -404,6 +443,8 @@ public struct MeetingBoardActions {
     public var playLine: @MainActor (MeetingLine) -> Void
     /// Write a finished meeting's notes again, from the best transcript there is.
     public var rewriteNotes: @MainActor () -> Void
+    /// Run the after-call pass for a finished meeting that has no accurate transcript.
+    public var transcribeAgain: @MainActor () -> Void
 
     public init(
         stop: @escaping @MainActor () -> Void = {},
@@ -417,9 +458,11 @@ public struct MeetingBoardActions {
         renameVoice: @escaping @MainActor (String, String) -> Void = { _, _ in },
         setVoiceMine: @escaping @MainActor (String, Bool) -> Void = { _, _ in },
         playLine: @escaping @MainActor (MeetingLine) -> Void = { _ in },
-        rewriteNotes: @escaping @MainActor () -> Void = {}
+        rewriteNotes: @escaping @MainActor () -> Void = {},
+        transcribeAgain: @escaping @MainActor () -> Void = {}
     ) {
         self.rewriteNotes = rewriteNotes
+        self.transcribeAgain = transcribeAgain
         self.renameVoice = renameVoice
         self.setVoiceMine = setVoiceMine
         self.playLine = playLine

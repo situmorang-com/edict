@@ -170,28 +170,68 @@ struct MeetingNotesCheckTests {
 
     // MARK: Summary
 
-    @Test("A clean recap passes unchanged")
-    func summaryPasses() throws {
+    @Test("Clean key points pass unchanged")
+    func highlightsPass() throws {
         let basis = "Northwind asked for 15% off.\nWe agreed on 12%."
-        let verdict = MeetingNotesCheck.vetSummary("Northwind asked for 15% off. The team agreed on 12%.", basis: basis, wordLimit: 120)
-        #expect(try verdict.result.get() == "Northwind asked for 15% off. The team agreed on 12%.")
+        let verdict = MeetingNotesCheck.vetHighlights(
+            ["Northwind asked for 15% off.", "- The team agreed on 12%."], basis: basis, limit: 5, wordLimit: 30
+        )
+        #expect(try verdict.result.get() == ["Northwind asked for 15% off.", "The team agreed on 12%."])
         #expect(verdict.firings.isEmpty)
     }
 
-    @Test("A recap with a figure in neither the old recap nor the card is rejected")
-    func summaryNumber() {
-        let verdict = MeetingNotesCheck.vetSummary("Northwind asked for 18% off.", basis: "Northwind asked for 15% off.", wordLimit: 120)
-        #expect(throws: MeetingNotesFailure.inventedNumber) { try verdict.result.get() }
+    @Test("A key point with a figure the notes do not hold is dropped, and the others stand")
+    func highlightsNumber() throws {
+        let verdict = MeetingNotesCheck.vetHighlights(
+            ["Northwind asked for 18% off.", "The renewal was discussed."], basis: "Northwind asked for 15% off the renewal.",
+            limit: 5, wordLimit: 30
+        )
+        #expect(try verdict.result.get() == ["The renewal was discussed."])
         #expect(verdict.firings[.summaryNumber] == 1)
+        // Nothing left is a failure, so the caller keeps the points it had.
+        let none = MeetingNotesCheck.vetHighlights(["Northwind asked for 18% off."], basis: "Northwind asked for 15% off.", limit: 5, wordLimit: 30)
+        #expect(throws: MeetingNotesFailure.inventedNumber) { try none.result.get() }
     }
 
-    @Test("A recap that changed language is rejected")
-    func summaryLanguage() {
+    @Test("Key points that changed language are rejected")
+    func highlightsLanguage() {
         let basis = "Kita sepakat untuk memakai vendor Northwind dan anggarannya akan dibahas lagi dengan tim minggu depan."
-        let english = "The team agreed that they would use the Northwind vendor and that the budget will be discussed with the team next week."
-        let verdict = MeetingNotesCheck.vetSummary(english, basis: basis, wordLimit: 120)
+        let english = ["The team agreed that they would use the Northwind vendor.", "The budget will be discussed with the team next week."]
+        let verdict = MeetingNotesCheck.vetHighlights(english, basis: basis, limit: 5, wordLimit: 30)
         #expect(throws: MeetingNotesFailure.languageDrifted) { try verdict.result.get() }
         #expect(verdict.firings[.languageDrift] == 1)
+    }
+
+    @Test("Key points: repeats go, the count is capped, a paragraph is read as its sentences")
+    func highlightsShape() throws {
+        let many = [
+            "Northwind asked for a discount on the renewal.", "The pilot starts in March with two sites.",
+            "Budi sends the revised contract.", "Training is planned for the finance team.",
+            "The invoice format changes next quarter.", "Contoso wants weekly status calls.",
+            "Hardware delivery slipped by a month.", "The steering committee meets in January.",
+        ]
+        let capped = try MeetingNotesCheck.vetHighlights(many, basis: many.joined(separator: " "), limit: 5, wordLimit: 30).result.get()
+        #expect(capped.count == 5)
+
+        let twice = MeetingNotesCheck.vetHighlights(
+            ["Northwind wants the renewal quote.", "Northwind wants the renewal quote"], basis: "Northwind wants the renewal quote.", limit: 5, wordLimit: 30
+        )
+        #expect(try twice.result.get().count == 1)
+        #expect(twice.firings[.duplicate] == 1)
+
+        let paragraph = try MeetingNotesCheck.vetHighlights(
+            ["Northwind wants the renewal quote. Contoso will reply about the discount."],
+            basis: "Northwind wants the renewal quote. Contoso will reply about the discount.", limit: 5, wordLimit: 30
+        ).result.get()
+        #expect(paragraph == ["Northwind wants the renewal quote.", "Contoso will reply about the discount."])
+
+        let empty = MeetingNotesCheck.vetHighlights(["  ", "\n"], basis: "x", limit: 5, wordLimit: 30)
+        #expect(throws: MeetingNotesFailure.self) { try empty.result.get() }
+
+        let long = Array(repeating: "word", count: 40).joined(separator: " ")
+        let cut = MeetingNotesCheck.vetHighlights([long], basis: long, limit: 5, wordLimit: 30)
+        #expect(try cut.result.get().first?.split(separator: " ").count == 30)
+        #expect(cut.firings[.summaryTrimmed] == 1)
     }
 
     @Test("Preambles, bullets, emphasis and wrapping quotes are removed")
@@ -199,27 +239,6 @@ struct MeetingNotesCheckTests {
         let raw = "Here is the updated recap:\n- **Northwind** asked for a discount.\n- The team agreed to respond."
         #expect(MeetingNotesCheck.tidySummary(raw) == "Northwind asked for a discount. The team agreed to respond.")
         #expect(MeetingNotesCheck.tidySummary("\"We met.\"") == "We met.")
-    }
-
-    @Test("An empty recap is a failure, not an empty summary")
-    func summaryEmpty() {
-        let verdict = MeetingNotesCheck.vetSummary("  \n ", basis: "x", wordLimit: 120)
-        #expect(throws: MeetingNotesFailure.self) { try verdict.result.get() }
-    }
-
-    @Test("A long recap fails a first attempt, so the model is asked again, and is cut on the last")
-    func summaryTrim() throws {
-        let sentence = "The team discussed the Northwind renewal in some detail today."  // 10 words
-        let raw = Array(repeating: sentence, count: 15).joined(separator: " ")
-        let first = MeetingNotesCheck.vetSummary(raw, basis: sentence, wordLimit: 120, finalAttempt: false)
-        #expect(throws: MeetingNotesFailure.self) { try first.result.get() }
-        #expect(first.firings[.summaryTrimmed] == 1)
-
-        let last = MeetingNotesCheck.vetSummary(raw, basis: sentence, wordLimit: 120, finalAttempt: true)
-        let summary = try last.result.get()
-        #expect(summary.split(separator: " ").count == 120)
-        #expect(summary.hasSuffix("today."))
-        #expect(last.firings[.summaryTrimmed] == 1)
     }
 
     @Test("Trimming keeps the opening sentence and the newest, and drops the oldest middle")
@@ -290,7 +309,7 @@ struct MeetingNotesCheckTests {
         #expect(en == "Language: English\n\nNotes:\n[00:00]\n- Anggaran dibahas\n- Decided: Pakai Northwind")
     }
 
-    @Test("The overview prompt carries the topics with two points each, then the lists, owner first")
+    @Test("The overview prompt carries every topic with all its points, then the lists, owner first")
     func overviewPrompt() {
         let topics = [
             MeetingTopic(title: "Discount", from: 0, to: 120, points: ["Northwind asked for fifteen percent.", "Twelve was agreed.", "A third point."]),
@@ -307,7 +326,10 @@ struct MeetingNotesCheckTests {
             Meeting: Northwind renewal
 
             Discussed:
-            - Discount: Northwind asked for fifteen percent. Twelve was agreed.
+            Discount:
+            - Northwind asked for fifteen percent.
+            - Twelve was agreed.
+            - A third point.
             - The pilot starts in March.
 
             Decided:
@@ -431,6 +453,26 @@ struct MeetingNotesCheckTests {
         #expect(kind("You need to upload proof of execution after delivery.") == nil)
         #expect(kind("As a partner I have to submit the claim myself.") == nil)
         #expect(kind("I need to check that with finance before Friday.") == .dated)
+        // Asked to be told something afterwards, and offers to come back: follow-ups with no day named.
+        #expect(kind("Please just let me know how much the dedicated service is going to be.") == .asked)
+        #expect(kind("Kabari saya kalau kontraknya sudah siap.") == .asked)
+        #expect(kind("Maybe I can just contact you again for that.") == .own)
+        #expect(kind("We need to clear it internally and then come back to you.") == .flagged)
+        #expect(kind("Let us know if there is anything else.") == nil)
+        #expect(kind("I can see the slide now.") == nil)
+    }
+
+    @Test("A task that does not say what is not a task")
+    func vagueTask() {
+        #expect(MeetingNotesCheck.isVagueTask("check that") && MeetingNotesCheck.isVagueTask("Send it.") && MeetingNotesCheck.isVagueTask("Kirim itu"))
+        #expect(!MeetingNotesCheck.isVagueTask("Send the contract") && !MeetingNotesCheck.isVagueTask("Check that the screenshots show the tenant"))
+        let vetted = MeetingNotesCheck.vet(
+            points: [], decisions: [], actions: [MeetingAction(text: "check that"), MeetingAction(text: "Send the revised quote")],
+            source: "Okay, I will check that. I'll send the revised quote.", earlier: [],
+            said: ["Okay, I will check that.", "I'll send the revised quote."]
+        )
+        #expect(vetted.actions.map(\.text) == ["Send the revised quote"])
+        #expect(!vetted.points.contains("check that"))
     }
 
     @Test("A name given a task counts only when it is a name")

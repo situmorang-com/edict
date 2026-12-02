@@ -178,7 +178,27 @@ public struct MeetingBoardView: View {
         // Not recording the user is said in words, every time: it is the one state where a quiet
         // board could be mistaken for a broken one, and the one the user most needs to trust.
         if state.phase.isLive, let sentence = state.micStatus.sentence {
-            out.append(.init(headline: "Not recording you", detail: sentence))
+            out.append(.init(headline: state.micStatus.isRecording ? "Recording you" : "Not recording you", detail: sentence))
+        }
+        if state.phase == .finished {
+            // Half a conversation reads like a whole one unless something says otherwise.
+            if state.record.mySideMissing {
+                out.append(.init(headline: "Your side is missing", detail: Self.mySideMissingSentence))
+            }
+            switch state.record.accuratePass {
+            case .failed(let reason):
+                out.append(.init(
+                    headline: "No accurate transcript",
+                    detail: "The after-call pass did not finish: \(reason) Choose ACCURATE TRANSCRIPT to run it again."
+                ))
+            case .waiting:
+                out.append(.init(
+                    headline: "Accurate transcript waiting",
+                    detail: "The after-call pass for this meeting starts when the current recording or pass is over."
+                ))
+            case .none, .running, .done:
+                break
+            }
         }
         for speaker in MeetingSpeaker.allCases {
             if let problem = state.trackProblem[speaker] {
@@ -187,6 +207,9 @@ public struct MeetingBoardView: View {
         }
         return out
     }
+
+    static let mySideMissingSentence = "Nothing you said is in this recording. Edict heard only the other side, "
+        + "so the notes are half the conversation, and any voice marked Me below is theirs."
 
     // MARK: Header
 
@@ -306,11 +329,6 @@ public struct MeetingBoardView: View {
                 .disabled(!state.phase.isLive)
                 .accessibilityLabel(state.phase == .paused ? "Resume recording" : "Pause recording")
 
-                if case .unsure = state.micStatus {
-                    TapeButton("Record me", action: actions.recordMeAnyway)
-                        .disabled(!state.phase.isLive)
-                        .help("Records your microphone for this meeting although Edict can't see whether you're muted in the call.")
-                }
                 TapeButton(
                     state.micStatus == .mutedInEdict ? "Unmute me" : "Mute me",
                     isLatched: state.micStatus == .mutedInEdict,
@@ -353,10 +371,24 @@ public struct MeetingBoardView: View {
                     .disabled(!canRewriteNotes)
                     .help("Writes the notes again from the best transcript there is: an overview, the topics with their main points, what was decided, and what is to do after the meeting.")
 
+                if canTranscribeAgain {
+                    TapeButton("Accurate transcript", action: actions.transcribeAgain)
+                        .help("Runs the after-call pass for this meeting: a slower, more accurate transcript with the voices apart, and the notes rewritten from it.")
+                }
+
                 readOutKey
             }
         }
         .fixedSize()
+    }
+
+    /// A finished meeting with audio whose after-call pass failed or was never run.
+    private var canTranscribeAgain: Bool {
+        guard state.phase == .finished, !state.record.audioFiles.isEmpty, state.record.accurateLines == nil else { return false }
+        switch state.record.accuratePass {
+        case .failed, .none: return true
+        case .waiting, .running, .done: return false
+        }
     }
 
     private var readOutKey: some View {
@@ -1204,9 +1236,10 @@ private struct MeetingListSection: View {
 private struct MeetingBullets: View {
     let items: [MeetingAction]
     var style: D.TypeStyle = D.type.body
+    var spacing: CGFloat = D.space.xxs
 
     var body: some View {
-        VStack(alignment: .leading, spacing: D.space.xxs) {
+        VStack(alignment: .leading, spacing: spacing) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .firstTextBaseline, spacing: D.space.xs) {
                     Text("•")
@@ -1269,13 +1302,13 @@ private struct SoFarColumn: View {
                     SilkscreenLabel(line, weight: .tiny)
                 }
             }
-            if !notes.overview.isEmpty {
-                Text(notes.overview)
-                    .typeStyle(MeetingBoardMetrics.summaryType)
-                    .foregroundStyle(D.color.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+            if !notes.highlights.isEmpty {
+                // The key points: the same bullets as everywhere on the board, a size up.
+                MeetingBullets(
+                    items: notes.highlights.map { .init(text: $0, owner: nil) },
+                    style: MeetingBoardMetrics.summaryType,
+                    spacing: D.space.xs
+                )
             }
             ForEach(Array(notes.topics.enumerated()), id: \.element.id) { offset, topic in
                 SeamDivider(.horizontal)
@@ -1400,12 +1433,20 @@ private struct MeetingReadOut: View {
                     .foregroundStyle(D.color.displayInk)
                     .opacity(D.opacity.ghost)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if !notes.overview.isEmpty {
-                Text(notes.overview)
-                    .typeStyle(MeetingBoardMetrics.readOutType)
-                    .foregroundStyle(D.color.displayInk)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+            } else if !notes.highlights.isEmpty {
+                VStack(alignment: .leading, spacing: D.space.md) {
+                    ForEach(Array(notes.highlights.enumerated()), id: \.offset) { _, point in
+                        HStack(alignment: .firstTextBaseline, spacing: D.space.md) {
+                            Text("•")
+                            Text(point)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .typeStyle(MeetingBoardMetrics.readOutType)
+                        .foregroundStyle(D.color.displayInk)
+                    }
+                }
             }
             ForEach(notes.topics) { topic in
                 section(

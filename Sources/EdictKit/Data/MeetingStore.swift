@@ -303,8 +303,8 @@ public final class MeetingStore {
         // The notes first, in the order a reader wants them: what it was about, the topics, what
         // was decided, what is to do. The pointers follow as the record they were written from.
         let notes = record.shownNotes
-        if !notes.overview.isEmpty {
-            out += "\n## Summary\n\n\(notes.overview)\n"
+        if !notes.highlights.isEmpty {
+            out += "\n## Summary\n\n" + notes.highlights.map { "- \($0)\n" }.joined()
         }
         if !notes.topics.isEmpty {
             out += "\n## Topics\n"

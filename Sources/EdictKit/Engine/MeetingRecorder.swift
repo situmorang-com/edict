@@ -192,8 +192,18 @@ final class MeetingChunker {
     private var stitchable: Bool { target.isInterleaved || target.channelCount == 1 }
 
     /// Convert one source buffer; returns the chunks it completed (often none).
-    func convert(_ buffer: AVAudioPCMBuffer) -> [AVAudioPCMBuffer] {
-        guard buffer.frameLength > 0 else { return [] }
+    func convert(_ source: AVAudioPCMBuffer) -> [AVAudioPCMBuffer] {
+        guard source.frameLength > 0 else { return [] }
+        // Wider than stereo — a surround output device, a microphone array — is averaged to one
+        // channel first: the converter returns silence for it, without an error (`ChannelFold`).
+        var buffer = source
+        if ChannelFold.needsFold(source.format) {
+            guard let mono = ChannelFold.fold(source) else {
+                conversionFailures += 1
+                return []
+            }
+            buffer = mono
+        }
         if inputFormat != buffer.format {
             inputFormat = buffer.format
             formatChanges += 1
@@ -807,10 +817,25 @@ final class MeetingMicrophone: @unchecked Sendable {
         guard AudioFormats.isUsable(format) else { throw AudioError.noInputDevice }
         // `format: nil` — an explicit format after a device change throws an uncatchable ObjC
         // exception (RECON §18).
+        let gain = OSAllocatedUnfairLock(initialState: ArrayMicGain())
+        let announced = OSAllocatedUnfairLock(initialState: false)
         input.installTap(onBus: 0, bufferSize: 4800, format: nil) { buffer, when in
+            let host = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
+            // A microphone another app holds with voice processing arrives as its raw capsules,
+            // which a converter turns into silence. Folded here, so the silence watch, the holding
+            // buffer, the file and the transcriber all get one audible channel. See `ChannelFold`.
+            if ChannelFold.needsFold(buffer.format) {
+                let lift = gain.withLock { $0.next(peak: ChannelFold.foldedPeak(buffer)) }
+                guard let mono = ChannelFold.fold(buffer, gain: lift) else { return }
+                if announced.withLock({ seen in defer { seen = true }; return !seen }) {
+                    Log.audio.notice("meeting microphone arrives as \(buffer.format.channelCount, privacy: .public) channels; folding them to one")
+                }
+                onBuffer(mono, host)
+                return
+            }
             // A copy, never the tap's own buffer (RECON, "COPY QUESTION").
             guard let copy = CaptureNode.deepCopy(buffer) else { return }
-            onBuffer(copy, when.isHostTimeValid ? when.hostTime : mach_absolute_time())
+            onBuffer(copy, host)
         }
         // The typed constant: the hand-typed string never fires (RECON §18).
         observer = NotificationCenter.default.addObserver(
@@ -1021,7 +1046,7 @@ public actor MeetingRecorder {
                         of: buffer.floatChannelData?[0], count: Int(buffer.frameLength))
                     if silence.withLock({ $0.heard(peak: peak, at: at) }) {
                         onEvent(.problem(.me, nil))
-                        Log.audio.info("meeting microphone has sound again after a silent stretch")
+                        Log.audio.notice("meeting microphone has sound again after a silent stretch")
                     }
                     let held = HeldMicBuffer(buffer: buffer, meetingSeconds: at)
                     let ready = micHold.withLock { $0.push(held, at: at) }
@@ -1061,7 +1086,7 @@ public actor MeetingRecorder {
             let dropped = micHold.withLock { $0.close() }
             if !paused { track?.pause() }
             report(live: false, for: .me)
-            Log.audio.info("meeting: not recording the user; \(dropped, privacy: .public) held buffers discarded")
+            Log.audio.notice("meeting: not recording the user; \(dropped, privacy: .public) held buffers discarded")
         }
     }
 
@@ -1090,7 +1115,7 @@ public actor MeetingRecorder {
         microphone = nil
         do {
             try startSource(for: .me, track: track)
-            Log.audio.info("meeting microphone rebuilt after a device change")
+            Log.audio.notice("meeting microphone rebuilt after a device change")
         } catch {
             onEvent(.problem(.me, Self.sentence(for: error, speaker: .me)))
         }
@@ -1118,7 +1143,7 @@ public actor MeetingRecorder {
         microphone = nil
         do {
             try startSource(for: .me, track: track)
-            Log.audio.info("meeting microphone reopened after silence, attempt \(attempt, privacy: .public), voice processing \(self.micVoiceProcessing, privacy: .public)")
+            Log.audio.notice("meeting microphone reopened after silence, attempt \(attempt, privacy: .public), voice processing \(self.micVoiceProcessing, privacy: .public)")
         } catch {
             onEvent(.problem(.me, Self.sentence(for: error, speaker: .me)))
         }

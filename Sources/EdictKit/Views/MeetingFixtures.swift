@@ -25,7 +25,7 @@ public enum MeetingFixtures {
             localeIdentifier: "en-US",
             lines: englishLines,
             cards: englishCards(start: start),
-            summary: englishOverview,
+            summary: MeetingNotes(overview: englishOverview).overviewLine,
             summaryUpdatedAt: start.addingTimeInterval(760)
         )
         let state = MeetingLiveState(record: record, phase: .recording)
@@ -94,6 +94,22 @@ public enum MeetingFixtures {
         state.volatile = [:]
         state.trackLive = [:]
         state.notesStatus = .idle
+        return state
+    }
+
+    /// Finished, with nothing of the user's in it and an after-call pass that did not finish: a
+    /// call whose microphone gave silence. Recorded before notes were kept, so the recap is all
+    /// there is, shown as its sentences.
+    public static func finishedOneSided(now: Date = Date()) -> MeetingLiveState {
+        let state = finished(now: now)
+        state.record.lines = state.record.lines.map { line in
+            var copy = line
+            copy.speaker = .others
+            return copy
+        }
+        state.record.notes = nil
+        state.record.audioFiles = [.me: "me.m4a", .others: "others.m4a"]
+        state.record.accuratePass = .failed(reason: "Stopped before it finished.")
         return state
     }
 
@@ -225,6 +241,7 @@ public enum MeetingFixtures {
             sheet("meeting-board-indonesian", board, boardView(liveIndonesian(now: now))),
             sheet("meeting-board-empty", board, boardView(justStarted(now: now))),
             sheet("meeting-board-finished", board, boardView(finished(now: now))),
+            sheet("meeting-board-one-sided", board, boardView(finishedOneSided(now: now))),
             sheet("meeting-board-voices", board, boardView(finishedWithVoices(now: now))),
             sheet("meeting-board-voices-naming", board, boardView(finishedWithVoices(now: now), namingVoices: true)),
             sheet("meeting-board-notes-failed", small, boardView(notesFailed(now: now))),
@@ -356,10 +373,13 @@ public enum MeetingFixtures {
         ]
     }
 
-    static let englishOverview =
-        "Contoso and Northwind went through the rollout after the Jakarta pilot. The Surabaya wave moves to "
-        + "12 January, the twenty extra licences go to the steering committee as a change request, and the "
-        + "data migration starts with a trial on the anonymised copy once Legal has signed off the archiving."
+    /// The key points the notes open with: one to a line, as `MeetingNotes.overview` holds them.
+    static let englishOverview = MeetingNotes.overview(from: [
+        "The Jakarta pilot is live at both branches and support tickets fell by about a third.",
+        "The Surabaya wave moves to 12 January because of Northwind's year-end freeze.",
+        "The twenty extra licences go to the steering committee as a change request.",
+        "Data migration starts with a trial on the anonymised copy once Legal has signed off the archiving.",
+    ])
 
     /// The notes the five cards build up to: four topics, the last still open while the meeting runs.
     static func englishNotes(stage: MeetingNotes.Stage, updatedAt: Date) -> MeetingNotes {

@@ -47,6 +47,12 @@ public final class MeetingController {
     /// for the log; the lines themselves are gone.
     @ObservationIgnored private var echoLinesDropped = 0
     @ObservationIgnored private var accurateTask: Task<Void, Never>?
+    /// Meetings waiting for their after-call pass, next first. One pass runs at a time and none
+    /// while a recording does.
+    @ObservationIgnored private var accurateQueue: [UUID] = []
+    @ObservationIgnored private var accurateRunning: UUID?
+    /// Passes stopped to make room for a recording; they go back to the front of the queue.
+    @ObservationIgnored private var accurateSetAside: Set<UUID> = []
     @ObservationIgnored private let windows = MeetingWindows()
     @ObservationIgnored private var endCountdown: Task<Void, Never>?
     @ObservationIgnored private var micTask: Task<Void, Never>?
@@ -75,6 +81,7 @@ public final class MeetingController {
     /// Load saved meetings and, if the user allows it, start watching for calls.
     public func bootstrap() {
         store.load()
+        settleStaleAccuratePasses()
         applyDetectionSetting()
     }
 
@@ -178,7 +185,7 @@ public final class MeetingController {
             return
         }
         endCountdown?.cancel()
-        accurateTask?.cancel()
+        pauseAccuratePass()
 
         let startedAt = Date()
         let record = MeetingRecord(
@@ -264,6 +271,7 @@ public final class MeetingController {
             try? store.save(state.record)
         }
         Log.engine.error("meeting failed to start or run")
+        runNextAccuratePass()
     }
 
     // MARK: Track events
@@ -353,11 +361,13 @@ public final class MeetingController {
 
     private func apply(_ status: MeetingMicStatus, to state: MeetingLiveState, recorder: MeetingRecorder) {
         let changed = status.isRecording != state.micStatus.isRecording
-        state.micStatus = status
-        if changed {
-            Task { await recorder.setRecordingMe(status.isRecording) }
-            Log.engine.info("meeting: recording the user \(status.isRecording ? "on" : "off", privacy: .public)")
+        // `notice`, so it is kept: on 2026-12-02 two calls lost the user's side and the log could
+        // not say whether this state had closed the microphone, because `info` is not stored.
+        if status.logWord != state.micStatus.logWord {
+            Log.engine.notice("meeting microphone: \(status.logWord, privacy: .public)")
         }
+        state.micStatus = status
+        if changed { Task { await recorder.setRecordingMe(status.isRecording) } }
     }
 
     private func toggleMuteMe() {
@@ -503,7 +513,7 @@ public final class MeetingController {
         notes.overview = overview
         notes.updatedAt = Date()
         state.record.notes = notes
-        state.record.summary = overview
+        state.record.summary = notes.overviewLine
         state.record.summaryUpdatedAt = notes.updatedAt
         store.saveSoon(state.record)
     }
@@ -555,8 +565,8 @@ public final class MeetingController {
             var stage = MeetingNotes.Stage.closed
             var before = 0
             if fromAccurate, let accurate = record.accurateLines, !accurate.isEmpty {
-                lines = MeetingOutline.split(accurate)
-                let stretches = MeetingOutline.stretches(lines).count
+                lines = MeetingOutline.noteLines(accurate)
+                let stretches = MeetingOutline.noteStretches(accurate).count
                 let total = stretches + MeetingOutline.topicCount(cards: stretches, duration: duration) + 1
                 cards = try await writer.cards(for: accurate, title: title, localeIdentifier: locale) { done, _ in
                     Task { @MainActor in status(.finalising(done: done, of: total)) }
@@ -579,7 +589,7 @@ public final class MeetingController {
             }
             update(id) { record in
                 record.notes = notes
-                if !notes.overview.isEmpty { record.summary = notes.overview }
+                if !notes.overview.isEmpty { record.summary = notes.overviewLine }
                 record.summaryUpdatedAt = notes.updatedAt
             }
             status(.idle)
@@ -635,6 +645,10 @@ public final class MeetingController {
                 let id = state.record.id
                 let accurate = state.record.accurateLines?.isEmpty == false
                 Task { await self.writeNotes(for: id, fromAccurate: accurate) }
+            },
+            transcribeAgain: { [weak self] in
+                guard let self, let state = self.live, state.phase == .finished else { return }
+                self.queueAccuratePass(state.record.id)
             }
         )
     }
@@ -751,26 +765,57 @@ public final class MeetingController {
         // The closing pass before the after-call one, not beside it: they would share the machine,
         // and the notes are what the user is waiting for.
         await writeNotes(for: state.record.id, fromAccurate: false)
-        runAccuratePass(state)
+        queueAccuratePass(state.record.id)
     }
 
     // MARK: After the call
 
-    /// Hand the recording to `transcribe-meeting` for the accurate, speaker-labelled transcript.
-    /// Slow on purpose (about 1.5 minutes per 5 of audio), so it runs in the background and its
-    /// result lands in the meeting's folder.
-    private func runAccuratePass(_ state: MeetingLiveState) {
-        guard settings.meetingAccuratePass, let tool = MeetingTool.locate() else { return }
-        let folder = store.folder(for: state.record.id)
-        let tracks = state.record.audioFiles.values.sorted().map { folder.appendingPathComponent($0) }
-        guard !tracks.isEmpty else { return }
-        let language = MeetingTool.languageCode(forLocale: state.record.localeIdentifier)
-        state.record.accuratePass = .running
-        store.saveSoon(state.record)
-        let id = state.record.id
+    /// Ask for a finished meeting's accurate, speaker-labelled transcript from `transcribe-meeting`.
+    ///
+    /// Queued rather than started. On 2026-12-02 a second call was recorded a minute after the
+    /// first ended: starting it cancelled the first meeting's pass, the meeting was left with
+    /// "Stopped before it finished", and nothing ever ran it again. Now a pass a recording
+    /// interrupts goes back to the front of the queue and runs when the recording is over.
+    private func queueAccuratePass(_ id: UUID) {
+        guard settings.meetingAccuratePass, MeetingTool.locate() != nil else { return }
+        guard accurateRunning != id, !accurateQueue.contains(id) else { return }
+        accurateQueue.append(id)
+        update(id) { $0.accuratePass = .waiting }
+        runNextAccuratePass()
+    }
+
+    /// Stop the running pass for a recording that is about to start, keeping its place.
+    private func pauseAccuratePass() {
+        guard let id = accurateRunning else { return }
+        accurateSetAside.insert(id)
+        accurateTask?.cancel()
+    }
+
+    /// Start the next waiting pass, if nothing is recording and none is running. Slow on purpose
+    /// (about 1.5 minutes per 5 of audio), so it runs in the background and its result lands in
+    /// the meeting's folder.
+    private func runNextAccuratePass() {
+        guard accurateRunning == nil, !isRecording, !accurateQueue.isEmpty else { return }
+        let id = accurateQueue.removeFirst()
+        guard let tool = MeetingTool.locate(), let record = record(id) else {
+            update(id) { $0.accuratePass = .failed(reason: "The transcribe-meeting command was not found.") }
+            runNextAccuratePass()
+            return
+        }
+        let folder = store.folder(for: id)
+        let tracks = record.audioFiles.values.sorted().map { folder.appendingPathComponent($0) }
+        guard !tracks.isEmpty else {
+            update(id) { $0.accuratePass = .failed(reason: "This meeting has no audio to transcribe.") }
+            runNextAccuratePass()
+            return
+        }
+        let language = MeetingTool.languageCode(forLocale: record.localeIdentifier)
+        accurateRunning = id
+        update(id) { $0.accuratePass = .running }
+        Log.engine.notice("after-call pass started; \(self.accurateQueue.count, privacy: .public) waiting")
         accurateTask = Task { [weak self] in
             let mixed = folder.appendingPathComponent("mixed.m4a")
-            let outcome: MeetingAccuratePass
+            var outcome: MeetingAccuratePass
             var transcript: MeetingTranscript?
             do {
                 try await MeetingRecorder.mixdown(tracks, to: mixed)
@@ -785,6 +830,16 @@ public final class MeetingController {
                 outcome = .failed(reason: error.localizedDescription)
             }
             guard let self else { return }
+            self.accurateRunning = nil
+            if transcript == nil, self.accurateSetAside.remove(id) != nil {
+                // Interrupted by a recording, not failed: back to the front of the queue.
+                outcome = .waiting
+                self.accurateQueue.insert(id, at: 0)
+                Log.engine.notice("after-call pass set aside for a recording")
+            } else {
+                self.accurateSetAside.remove(id)
+                Log.engine.notice("after-call pass ended: \(transcript == nil ? "failed" : "done", privacy: .public)")
+            }
             // The turns become the meeting's own lines, with the voices apart and the user's own
             // voice found by which track had words when it spoke. See `MeetingVoices`.
             let fillers = self.settings.removeFillers
@@ -800,6 +855,20 @@ public final class MeetingController {
             self.update(id, finish)
             // The notes again, on the transcript that heard the meeting better.
             if transcript != nil { await self.writeNotes(for: id, fromAccurate: true) }
+            self.runNextAccuratePass()
+        }
+    }
+
+    /// Meetings a previous run of Edict left mid-pass. Nothing is running for them now, so they are
+    /// marked as stopped, which is what makes the board offer to run the pass again.
+    private func settleStaleAccuratePasses() {
+        for record in store.meetings where record.id != accurateRunning && !accurateQueue.contains(record.id) {
+            switch record.accuratePass {
+            case .running, .waiting:
+                update(record.id) { $0.accuratePass = .failed(reason: "Edict quit before it finished.") }
+            case .none, .done, .failed:
+                break
+            }
         }
     }
 

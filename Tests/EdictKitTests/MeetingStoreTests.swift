@@ -244,7 +244,7 @@ struct MeetingStoreTests {
 
             ## Summary
 
-            Northwind asked for a discount and the team agreed to offer 12%.
+            - Northwind asked for a discount and the team agreed to offer 12%.
 
             ## Decided
 
@@ -287,7 +287,7 @@ struct MeetingStoreTests {
         r.cards = []
         r.lines = []
         r.notes = MeetingNotes(
-            overview: "Contoso and Northwind settled the discount.",
+            overview: "Contoso and Northwind settled the discount.\nThe pilot starts in March.",
             topics: [
                 MeetingTopic(title: "Discount", from: 0, to: 754, points: ["Northwind asked for 15%.", "12% was agreed."]),
                 MeetingTopic(title: "", from: 754, to: 1_500, points: ["The pilot starts in March."]),
@@ -304,7 +304,8 @@ struct MeetingStoreTests {
 
             ## Summary
 
-            Contoso and Northwind settled the discount.
+            - Contoso and Northwind settled the discount.
+            - The pilot starts in March.
 
             ## Topics
 
@@ -327,6 +328,46 @@ struct MeetingStoreTests {
 
             """
         #expect(md == expected)
+    }
+
+    @Test("Key points are the overview's lines, or the sentences of an overview written as prose")
+    func highlights() {
+        let bullets = MeetingNotes(overview: MeetingNotes.overview(from: ["Northwind wants 15% off", " The pilot starts in March. ", ""]))
+        #expect(bullets.highlights == ["Northwind wants 15% off", "The pilot starts in March."])
+        #expect(bullets.overviewLine == "Northwind wants 15% off. The pilot starts in March.")
+        let prose = MeetingNotes(overview: "We agreed on 2.5 million. Budi sends the contract. Start is 1 February.")
+        #expect(prose.highlights == ["We agreed on 2.5 million.", "Budi sends the contract.", "Start is 1 February."])
+        #expect(prose.overviewLine == prose.overview)
+        #expect(MeetingNotes().highlights.isEmpty)
+        // A meeting recorded before notes were kept shows its recap the same way.
+        var old = record()
+        old.notes = nil
+        #expect(old.shownNotes.highlights == ["Northwind asked for a discount and the team agreed to offer 12%."])
+    }
+
+    @Test("A meeting with the others written down and no line of the user's has its side missing")
+    func mySideMissing() {
+        func line(_ speaker: MeetingSpeaker, _ index: Int) -> MeetingLine {
+            MeetingLine(speaker: speaker, start: Double(index) * 5, end: Double(index) * 5 + 4, text: "Line number \(index).")
+        }
+        var r = record()
+        r.lines = (0..<6).map { line(.others, $0) }
+        #expect(r.mySideMissing)
+        r.lines.append(line(.me, 6))
+        #expect(!r.mySideMissing)
+        // Too little said to tell.
+        r.lines = (0..<4).map { line(.others, $0) }
+        #expect(!r.mySideMissing)
+        r.lines = []
+        #expect(!r.mySideMissing)
+    }
+
+    @Test("An after-call pass waiting its turn survives a save")
+    func waitingPass() throws {
+        var r = record()
+        r.accuratePass = .waiting
+        let data = try MeetingStore.makeEncoder().encode(r)
+        #expect(try MeetingStore.makeDecoder().decode(MeetingRecord.self, from: data).accuratePass == .waiting)
     }
 
     @Test("Markdown of a meeting in progress with nothing yet")

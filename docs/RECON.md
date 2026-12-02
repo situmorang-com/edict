@@ -1432,6 +1432,11 @@ hand is "other".
   while WhatsApp still holds the microphone. Needs a live WhatsApp call. If neither does, the warning
   at least says the user's side is missing, during the call rather than after it.
 
+**Corrected on 2026-12-03** by "The microphone during a call that uses voice processing". The
+buffers were not zero: "every sample zero" was read off `me.m4a`, which is what the converter wrote.
+The microphone was delivering three quiet channels, the converter turned them into silence, and
+this watch — measuring the raw buffer — saw sound and never reopened anything, on any of three calls.
+
 ### The after-call Whisper pass "gave no reason" (2026-12-01)
 
 The same meeting's accurate pass failed with "it gave no reason". Reproduced by running
@@ -1639,8 +1644,9 @@ task must not lend it an "I will": only the sentence itself and a short reply af
 
 ### Not verified
 
-- **Nobody has read the notes written for the real call.** Everything about it above is a count.
-  Whether the topics are the important ones, and whether the titles say so, is the user's to judge.
+- **Nobody has read the notes written for the two-hour call.** Everything about it above is a
+  count. Whether the topics are the important ones, and whether the titles say so, is the user's to
+  judge. A nine-minute call was read the next day: see "A short call, read" below.
 - Topic boundaries against a person's judgement, on any meeting.
 - A real task said impersonally ("Then send us a revised quote", no time) is demoted to a point. So
   the "after the meeting" list errs towards missing a task rather than inventing one.
@@ -1653,3 +1659,145 @@ task must not lend it an "I will": only the sentence itself and a short reply af
 - A meeting with no after-call transcript and an echo-doubled live one (the real call's live record
   held 2,715 lines and 34,115 words against 15,668 after the call): notes written from it at Stop
   read every sentence twice.
+
+### A short call, read (2026-12-03)
+
+The first notes anyone read. A 9-minute WhatsApp call with a client, of which only the client's
+side was recorded (next section): 31 after-call turns, 458 words, one voice. The user asked for it
+to be checked, so the notes were read, on a private copy, never stored in the repository.
+
+As committed the day before, the notes were thin: 2 stretches of 400 words, so 2 cards; one topic
+(one per twelve minutes) of 4 points; no decision and no task. The cards had held 10 points. The two
+real follow-ups — the client asking to be told a price, and saying they would settle something
+internally and call back — were both demoted: "please just let me know how much …" carried no day,
+and "I will check that" was three sentences from what it referred to.
+
+Changed, each measured on that call:
+
+- **Key points instead of a paragraph.** The overview is now up to five one-sentence bullets, most
+  important first, chosen from every point of every topic (`MeetingNotes.overview`, one to a line;
+  `highlights` reads them, and reads an older prose overview as its sentences). Asked for by the
+  user; it is also how the note takers above open theirs. A point with an unsupported figure or a
+  repeat is dropped on its own instead of failing the whole overview.
+- **Short meetings get more topics**: one per four minutes up to three, where the twelve-minute rule
+  gave one. **Short transcripts get finer stretches**: 150 words at the least, aiming for six
+  stretches, where 400 gave two.
+- **Asking to be told, and offering to come back, are follow-ups without a day**: "let me know",
+  "kabari", "I can contact you", "get back to you", "come back to you". "Let me know if you have
+  questions" is not.
+- **A closing stretch under a third of the size joins the one before.** Alone, the goodbye became a
+  card and a topic, and the model, with nothing to go on, wrote "Will confirm the language
+  requirement" — from the word "Language" in its own prompt.
+- **"Check that" is not a task.** Three words or fewer ending in a bare pronoun is dropped.
+
+After: 3 stretches, 3 cards holding 16 points; 3 topics of 5, 2 and 4 points with titles of 2 to 5
+words; 5 key points (52 words); 0 decided; 2 after the meeting; 0 of 17 written items with a figure
+the transcript does not hold; 9 s for the cards and 5 s for the notes. Read: the three topics are the
+call's three subjects, and the two follow-ups are the two real ones, worded loosely. Still wrong:
+"pay as you go" became "for initial payment", and a mishearing of the transcript ("house of
+dedicated service") went straight into a key point. With one side of the conversation missing, a
+figure the client repeated back reads as something they "confirmed".
+
+The two-hour call again with all of this, one run, counts only: 47 of 47 stretches noted, 230
+points, 8 topics, 3 decided, 19 after the meeting (17 before the new cues; 2 with an owner), 5 key
+points in 62 words, 0 of 70 written items with an unsupported figure; 160 s for the cards and 22 s
+for the notes. On the synthetic briefing the key points were five true statements of the programme
+and its two noted tasks; the build-up of 8 cards took 38.7 s, its slowest step 5.3 s.
+
+## The microphone during a call that uses voice processing (2026-12-03)
+
+Three WhatsApp calls were recorded with the user's whole side missing: the one of 2026-12-01
+("Microphone silenced by a WhatsApp call") and two on 2026-12-02. Measured on the two of 12-02:
+
+- 14:28, started from the offer as a WhatsApp meeting: `me.m4a` 8 min 54 s, mean and max volume
+  both −91.0 dB, every one-second window's peak −∞. 75 live lines, none the user's.
+- 14:12, started by hand ("other", so mute following did not apply): `me.m4a` 15 min 38 s, silent
+  for 935 s; sound (peak −48.3 dB) only in the last 3 s, from the second the call ended.
+- The audio system's own log for Edict: the microphone engine started once at each meeting's
+  start and was not stopped or restarted until the call ended and the device reconfigured. The
+  silence watch never reopened it, in either call.
+
+### Reproduced without a call
+
+A second process holding the built-in microphone with `inputNode.setVoiceProcessingEnabled(true)`
+— what a call app does — while a first opens it plainly. M5 Pro, macOS 27.3, MacBook Pro
+Microphone, a quiet room; levels only, nothing stored:
+
+| | microphone free | microphone held |
+|---|---|---|
+| device's input channels | 1 | **3** |
+| `AVAudioEngine` input format | 1 ch, 96 kHz | 3 ch, 96 kHz, layout `DiscreteInOrder \| 3` |
+| peak per channel | −35 to −43 dB | −58 to −69 dB |
+| room noise, median of 100 ms windows | −59.5 dB | −81.2 dB (the three averaged) |
+| `AVAudioConverter` to 16 kHz mono Int16 | peak 4,764 of 32,767 | **exact zero**, 47,889 frames, no error |
+
+The zero is the same with `downmix` on or off. With `channelMap = [0]` the same converter gave a
+peak of 193; averaging the three channels in Float32 first gave 191, and 3,059 with a gain of 16.
+Opening the microphone *with* voice processing in the second process too gave 9 identical channels
+at 48 kHz, peak −46 dB.
+
+So: the held microphone is its three raw capsules, about 21.7 dB down; the converter both capture
+paths used turns three discrete channels into silence without complaint; and `MicSilenceWatch`
+measured channel 0 of the raw buffer (3.5e-4 to 1.6e-3 against a floor of 1e-5), so it heard "sound"
+and did nothing.
+
+### The fix
+
+`ChannelFold` averages anything wider than stereo to one Float32 channel before a converter sees
+it. For a microphone the fold lifts by `ArrayMicGain`: 20 dB, cut at once for a buffer that would
+pass 0.9 and recovering 5 % a buffer. It sits in three places: the meeting microphone's tap (so the
+watch, the holding buffer, the file and the transcriber all get the folded channel), `MeetingChunker`
+(a surround output device would have silenced the call's track the same way), and dictation's
+`CaptureNode` — a dictation started during such a call converted to silence too.
+
+`EDICT_MIC_TESTS=1 swift test --filter MeetingMicrophoneLive`, which opens the app's own
+`MeetingMicrophone` for three seconds and prints levels:
+
+- free: 1 ch 96 kHz, 31 buffers, peak −21.8 dB; after conversion peak 2,255 of 32,767.
+- held by the second process: 1 ch 96 kHz, 30 buffers, peak −49.0 dB; after conversion peak 86 of
+  32,767, no failures. Before the fold this was exact zero.
+
+Two changes beside it. An unreadable mute button now **records** and says so on the board
+(`MeetingMicStatus.unsure`); it used to record nothing, and whether that state was also at work on
+12-02 cannot be known, because the lines that would say were logged at `info`, which is not kept.
+Those lines — the microphone's state, a reopening, the fold — are now `notice`. And a finished
+meeting with the others written down and no line of the user's says "Your side is missing"
+(`MeetingRecord.mySideMissing`).
+
+### Not verified
+
+- **A real WhatsApp call.** The hold was my own process. That WhatsApp holds the microphone the
+  same way rests on the system log of 2026-12-01, which showed it opening the built-in microphone
+  with Apple's voice processing.
+- **How well the raw capsules transcribe.** The three channels are averaged, not beamformed, and
+  lifted 20 dB. Playing a sentence through the speakers did not measure it: the holder's voice
+  processing ducks other sound (the sentence's loud windows fell from −24.7 dB free to −76.6 dB
+  held), so the test said nothing about a person speaking.
+- The 20 dB: measured as room noise on one Mac. Averaging three capsules lowers uncorrelated noise
+  by about 5 dB and a voice by none, so the voice's own gap is likely smaller.
+- Dictation during a call. Same fold, never tried with a key held.
+- Whether mute following can read WhatsApp's mute button at all.
+- The three recordings already made cannot be repaired: their `me.m4a` holds zeros.
+
+### From the same two recordings
+
+- **The after-call pass of the first was lost.** Starting the second recording cancelled it
+  ("Stopped before it finished.") and nothing retried. Passes are now queued, one at a time and
+  none during a recording; one that a recording interrupts goes back to the front. A finished
+  meeting whose pass failed or never ran shows why and has an ACCURATE TRANSCRIPT key. Unproven
+  in the app: the queue has no test that runs the tool.
+- **One voice was found as four.** With the user's track silent, `mixed.m4a` held one person and
+  speaker detection labelled the 31 turns A to D, with turns cut mid-sentence. The user marked A
+  as "Me"; every line of A was the client's. Nothing here fixes the detection; the board now says
+  that no voice in such a meeting is the user's.
+- **Whisper wrote a marker into the words**: "NEW SPEAKER: Sorry, …". `MeetingVoices.withoutMarkers`
+  takes it out.
+- **`RateWatch` relabelled the tail of both recordings.** When the call ended the frames stopped
+  part-way through a window: one meeting was set to 88,200 Hz for its last nine seconds (the real
+  96,000 is within the watch's 10 % of that, so it never switched back), the other to 48,000 and
+  back within two. A new rate now has to be measured in two windows running.
+- **The live engine misheard the terms that mattered**, which the Whisper pass got: a university's
+  name, "schema structure", "refactoring", and "F4 first" written as "F41st" — the engine's
+  ordinal formatting, seven times in nine minutes. Not addressed.
+- Model tests of mine were running on the Mac during the second call (14:27–14:33). Edict's own
+  card took up to 3.2 s and its summary 5.2 s then; nothing failed.

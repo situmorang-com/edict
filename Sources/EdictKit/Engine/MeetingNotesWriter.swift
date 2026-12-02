@@ -146,10 +146,14 @@ struct MeetingTopicDraft {
 /// The overview as sentences. A list of sentences rather than free text because free text came
 /// back as a little document: measured 2026-12-02, "Meeting Notes – Funding and Engagement Rules
 /// The meeting discussed … Action Items Submit nomination form …", headings and all.
+///
+/// Since 2026-12-03 each entry is one key point rather than a sentence of a paragraph: the user
+/// asked for the summary as bullets, which is also how the note takers this was modelled on open
+/// theirs (Fathom's "Takeaways", Zoom's "Quick recap").
 @Generable
 struct MeetingOverviewDraft {
-    @Guide(description: "Two or three plain sentences. No heading, no list.", .maximumCount(3))
-    var sentences: [String]
+    @Guide(description: "The things that matter most from the whole meeting, most important first. Each is one short plain sentence. No heading.", .maximumCount(5))
+    var points: [String]
 }
 
 // MARK: - Writer
@@ -186,8 +190,10 @@ public actor MeetingNotesWriter {
     /// tests for their measurements.
     public private(set) var lastReport: MeetingNotesReport?
 
-    /// The overview's ceiling in words: it is the paragraph over the topics, not the notes.
-    static let overviewWordLimit = 80
+    /// The most key points an overview has. Must match `MeetingOverviewDraft`'s guide.
+    static let overviewPoints = 5
+    /// A key point's ceiling in words: past this it is a paragraph.
+    static let overviewPointWords = 30
     /// The most points one topic keeps. Must match `MeetingTopicDraft`'s guide.
     static let topicPoints = 5
     /// Tokens kept free for instructions, schema and answer when estimating whether a stretch fits.
@@ -337,15 +343,16 @@ public actor MeetingNotesWriter {
 
     // MARK: Overview
 
-    /// Two or three sentences over the topics: what the meeting is about and what has come of it,
-    /// in the meeting's language, at most ``overviewWordLimit`` words.
+    /// The meeting's key points, one to a line — at most ``overviewPoints`` of them, in the
+    /// meeting's language: what a reader who was not there most needs, before the topics.
     ///
     /// Written from the topics, not from the transcript and not from its own previous version, so
     /// the first ten minutes weigh what the last ten do. The rolling recap this replaces was
     /// rewritten from itself after every card, and by the end of a long meeting described its end.
     ///
-    /// Throws ``MeetingNotesFailure/languageDrifted`` or ``MeetingNotesFailure/inventedNumber`` when
-    /// both attempts fail a check; the caller keeps the overview it had.
+    /// A point with a figure the notes do not hold, or said twice, is dropped rather than failing
+    /// the rest. Throws ``MeetingNotesFailure/languageDrifted`` when both attempts answer in
+    /// another language, and a failure when nothing usable came back; the caller keeps what it had.
     public func overview(
         title: String, topics: [MeetingTopic], decisions: [String], followUps: [MeetingAction],
         localeIdentifier: String, finished: Bool
@@ -363,17 +370,18 @@ public actor MeetingNotesWriter {
 
         var attempts = 0
         var firings: [MeetingNotesCheck.Firing: Int] = [:]
-        var failure = MeetingNotesFailure.failed("The overview could not be written this time. The previous one was kept.")
+        var failure = MeetingNotesFailure.failed("The key points could not be written this time. The previous ones were kept.")
         while attempts < 2 {
             attempts += 1
             let draft = try await generateOverview(prompt: prompt, instructions: instructions)
-            let raw = draft.sentences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
-            let verdict = MeetingNotesCheck.vetSummary(raw, basis: basis, wordLimit: Self.overviewWordLimit, finalAttempt: attempts == 2)
+            let verdict = MeetingNotesCheck.vetHighlights(
+                draft.points, basis: basis, limit: Self.overviewPoints, wordLimit: Self.overviewPointWords
+            )
             firings.merge(verdict.firings, uniquingKeysWith: +)
             switch verdict.result {
-            case .success(let overview):
-                finish(.overview, started: started, attempts: attempts, firings: firings, kept: CleanUpCheck.words(in: overview).count)
-                return overview
+            case .success(let points):
+                finish(.overview, started: started, attempts: attempts, firings: firings, kept: points.count)
+                return MeetingNotes.overview(from: points)
             case .failure(let problem):
                 failure = problem
                 try Task.checkCancellation()
@@ -382,13 +390,18 @@ public actor MeetingNotesWriter {
                 // instructions, so it does not dilute them on the first attempt.
                 switch problem {
                 case .languageDrifted: prompt += "\n\nWrite in \(language)."
-                case .inventedNumber: prompt += "\n\nUse no number that is not written above."
-                default: prompt += "\n\nWrite at most three short sentences."
+                default: prompt += "\n\nGive at most five short sentences, using no number that is not written above."
                 }
             }
         }
         finish(.overview, started: started, attempts: attempts, firings: firings, kept: 0)
         throw failure
+    }
+
+    /// The key points without the model: the first point of each topic. What the notes open with
+    /// when the overview could not be written and there is none from before.
+    static func plainOverview(from topics: [MeetingTopic]) -> String {
+        MeetingNotes.overview(from: Array(topics.compactMap(\.points.first).prefix(overviewPoints)))
     }
 
     // MARK: A transcript, after the call
@@ -403,7 +416,7 @@ public actor MeetingNotesWriter {
         progress: @Sendable (Int, Int) -> Void = { _, _ in }
     ) async throws -> [MeetingCard] {
         try requireModel(localeIdentifier)
-        let stretches = MeetingOutline.stretches(MeetingOutline.split(lines))
+        let stretches = MeetingOutline.noteStretches(lines)
         var cards: [MeetingCard] = []
         for (index, stretch) in stretches.enumerated() {
             try Task.checkCancellation()
@@ -477,6 +490,7 @@ public actor MeetingNotesWriter {
         } catch {
             // The topics stand without it.
         }
+        if overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { overview = Self.plainOverview(from: topics) }
         progress(steps, steps)
         return MeetingNotes(overview: overview, topics: topics, decisions: decisions, followUps: tasks, stage: stage)
     }
@@ -515,15 +529,15 @@ public actor MeetingNotesWriter {
     /// owner-first ("Budi: run two sessions"), gave "Budi will run two training sessions" and "Budi
     /// Santoso akan mengirimkan kontrak".
     static let overviewInstructions = """
-        You write the opening lines of a meeting's notes for someone who was not there. \
-        In two or three plain sentences, say what the meeting was about and what came out of it, keeping each task as still to be done. \
+        You write the key points of a meeting for someone who was not there. \
+        Give the few things that matter most: what was asked, offered, agreed or left open, keeping each task as still to be done. \
         Use only what the notes say, in their language.
         """
 
-    /// The same while the meeting is still running, when the overview is what READ OUT shows.
+    /// The same while the meeting is still running, when the key points are what READ OUT opens with.
     static let liveOverviewInstructions = """
-        You write the opening lines of the notes of a meeting still going on, to be read aloud to the people in it. \
-        In two or three plain sentences, say what the meeting is about and what has come out of it so far, keeping each task as still to be done. \
+        You write the key points so far of a meeting still going on, to be read aloud to the people in it. \
+        Give the few things that matter most: what was asked, offered, agreed or left open, keeping each task as still to be done. \
         Use only what the notes say, in their language.
         """
 
@@ -574,12 +588,12 @@ public actor MeetingNotesWriter {
         return parts.joined(separator: "\n\n")
     }
 
-    /// The topics, each with its first two points, then what was decided and what is to do.
+    /// The topics, each with its points, then what was decided and what is to do.
     ///
     /// Headings in the meeting's language because English ones leaked: measured 2026-11-30, an
-    /// Indonesian recap came back ending "To do: kirim kontrak ke Northwind (Budi Santoso)". Two
-    /// points a topic and six of each list, so a three-hour meeting's prompt is still a few hundred
-    /// words.
+    /// Indonesian recap came back ending "To do: kirim kontrak ke Northwind (Budi Santoso)". Every
+    /// point of every topic — at most eight topics of five — and six of each list: the key points
+    /// are chosen from the points, so the model has to be shown them all.
     static func overviewPrompt(
         title: String, topics: [MeetingTopic], decisions: [String], followUps: [MeetingAction], localeIdentifier: String
     ) -> String {
@@ -587,9 +601,8 @@ public actor MeetingNotesWriter {
         var parts = [labels.language]
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { parts.append("\(labels.meeting): \(name)") }
-        let lines = topics.map { topic in
-            let points = topic.points.prefix(2).joined(separator: " ")
-            return "- " + (topic.title.isEmpty ? points : "\(topic.title): \(points)")
+        let lines = topics.flatMap { topic in
+            (topic.title.isEmpty ? [] : ["\(topic.title):"]) + topic.points.map { "- \($0)" }
         }
         parts.append("\(labels.discussed):\n" + lines.joined(separator: "\n"))
         if !decisions.isEmpty {

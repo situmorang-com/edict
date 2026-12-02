@@ -419,6 +419,9 @@ final class CaptureNode: @unchecked Sendable {
     /// discontinuity at every 100–400 ms boundary (RECON §17).
     private let converter: AVAudioConverter?
 
+    /// The lift for a microphone that arrives as its raw array. Touched only by the tap.
+    private let arrayGain = Mutex(ArrayMicGain())
+
     /// `.bufferingNewest(n)` capacity, in buffers. Sized in *seconds* on purpose: `n` is a count
     /// of tap buffers, each ≥100 ms by API contract, and at 16 kHz mono Int16 (32 KB/s) even 100 s
     /// of headroom costs ~3 MB. A small `n` here is the difference between a complete transcript
@@ -455,10 +458,14 @@ final class CaptureNode: @unchecked Sendable {
         // Conversion is not optional and it is not just a resample: hardware is 24 or 48 kHz
         // Float32 non-interleaved, the analyzer takes only 16 kHz Int16 *interleaved*
         // (RECON §17). Rate, depth and interleaving all change, in one converter.
-        if hardwareFormat == analyzerFormat {
+        // A microphone wider than stereo is folded to one channel in the tap, so the converter is
+        // built for what the fold hands it. See `ChannelFold`: without this a dictation started
+        // during a WhatsApp or FaceTime call converts to silence.
+        let sourceFormat = ChannelFold.folded(hardwareFormat)
+        if sourceFormat == analyzerFormat {
             self.converter = nil
         } else {
-            guard let converter = AVAudioConverter(from: hardwareFormat, to: analyzerFormat) else {
+            guard let converter = AVAudioConverter(from: sourceFormat, to: analyzerFormat) else {
                 throw AudioError.converterUnavailable
             }
             converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
@@ -558,8 +565,15 @@ final class CaptureNode: @unchecked Sendable {
 
     // MARK: the tap thread
 
-    private func handleTap(_ buffer: AVAudioPCMBuffer) {
+    private func handleTap(_ tapped: AVAudioPCMBuffer) {
         let started = DispatchTime.now().uptimeNanoseconds
+
+        var buffer = tapped
+        if ChannelFold.needsFold(tapped.format) {
+            let lift = arrayGain.withLock { $0.next(peak: ChannelFold.foldedPeak(tapped)) }
+            guard let mono = ChannelFold.fold(tapped, gain: lift) else { return }
+            buffer = mono
+        }
 
         // Metering runs whether or not the gate is open, so the meter can show that the
         // microphone is alive before the user commits to a recording.

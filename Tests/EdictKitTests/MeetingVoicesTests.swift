@@ -5,6 +5,14 @@ import Testing
 @Suite("Meeting voices")
 struct MeetingVoicesTests {
 
+    @Test("A speaker-change marker written into the words is taken out")
+    func markers() {
+        #expect(MeetingVoices.withoutMarkers("NEW SPEAKER: Sorry, I mean the other one.") == "Sorry, I mean the other one.")
+        #expect(MeetingVoices.withoutMarkers("Okay. NEW SPEAKER: Then we start in February.") == "Okay. Then we start in February.")
+        #expect(MeetingVoices.withoutMarkers(">> Thank you all.") == "Thank you all.")
+        #expect(MeetingVoices.withoutMarkers("  The new speaker joins on Friday.  ") == "The new speaker joins on Friday.")
+    }
+
     private func turn(_ voice: String?, _ start: Double, _ end: Double, _ text: String = "Words.", flags: [String] = []) -> MeetingTranscript.Line {
         MeetingTranscript.Line(start: start, end: end, speaker: voice, text: text, flags: flags)
     }

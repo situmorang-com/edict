@@ -222,8 +222,9 @@ struct MeetingNotesModelTests {
         )
         print("[meeting-notes] id overview: \(Self.describe(await writer.lastReport))\n  \(overview)")
         #expect(!TextRefiner.languageDrifted(from: source, to: overview))
-        #expect(CleanUpCheck.words(in: overview).count <= MeetingNotesWriter.overviewWordLimit)
-        #expect(!overview.contains("\n"))
+        let points = MeetingNotes(overview: overview).highlights
+        #expect(!points.isEmpty && points.count <= MeetingNotesWriter.overviewPoints)
+        #expect(points.allSatisfy { CleanUpCheck.words(in: $0).count <= MeetingNotesWriter.overviewPointWords })
     }
 
     @Test("The briefing built up card by card, then closed", .timeLimit(.minutes(6)))
@@ -279,7 +280,8 @@ struct MeetingNotesModelTests {
         #expect(closed.followUps.count <= 4)
         #expect(closed.decisions.count <= 1)
         #expect(!closed.overview.isEmpty)
-        #expect(CleanUpCheck.words(in: closed.overview).count <= MeetingNotesWriter.overviewWordLimit)
+        #expect(closed.highlights.count <= MeetingNotesWriter.overviewPoints)
+        print("[meeting-notes] briefing key points:\n" + closed.highlights.map { "  • \($0)" }.joined(separator: "\n"))
         Self.expectNoInventedFigures(closed, source: lines)
     }
 
@@ -351,12 +353,12 @@ struct MeetingNotesCorpusTests {
         var stage = MeetingNotes.Stage.closed
         let started = Date()
         if let accurate = record.accurateLines, !accurate.isEmpty {
-            lines = MeetingOutline.split(accurate)
+            lines = MeetingOutline.noteLines(accurate)
             // The writer's own loop, opened up so each card's report can be counted.
             cards = []
             var why: [String: Int] = [:]
             var emptyWords: [Int] = []
-            for stretch in MeetingOutline.stretches(lines) {
+            for stretch in MeetingOutline.noteStretches(accurate) {
                 do {
                     let card = try await writer.card(for: stretch, earlier: cards, title: "", localeIdentifier: locale)
                     cards.append(card)
@@ -378,6 +380,10 @@ struct MeetingNotesCorpusTests {
         let carded = Date().timeIntervalSince(started)
         let notes = try await writer.notes(cards: cards, lines: lines, title: "", localeIdentifier: locale, duration: duration, stage: stage)
         let total = Date().timeIntervalSince(started)
+        // The notes themselves, beside the cards and as private: for reading what a real meeting got.
+        if let dump = ProcessInfo.processInfo.environment["EDICT_NOTES_DUMP"] {
+            try MeetingStore.makeEncoder().encode(notes).write(to: URL(fileURLWithPath: dump + ".notes.json"), options: .atomic)
+        }
 
         let withNotes = cards.filter { !$0.isEmpty }
         print("NOTES \(Int(duration / 60)) min, stage \(stage.rawValue): \(cards.count) cards (\(withNotes.count) with notes) in \(String(format: "%.0f", carded)) s, "

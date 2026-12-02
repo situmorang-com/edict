@@ -77,11 +77,28 @@ public enum MeetingMicStatus: Sendable, Hashable {
     case mutedInCall(app: String)
     /// Not recording: the user pressed MUTE ME on the board.
     case mutedInEdict
-    /// Not recording: Edict cannot read the call app's mute state, and does not record the user
-    /// unless told to.
+    /// Recording, although Edict cannot read the call app's mute state. Until 2026-12-03 this
+    /// state recorded nothing, and a call whose mute button could not be read lost the user's
+    /// whole side without a word in the log. Losing half a meeting is the worse mistake, so the
+    /// unreadable case now records and says so; MUTE ME is the user's way to stop it.
     case unsure(app: String)
 
-    public var isRecording: Bool { self == .recording }
+    public var isRecording: Bool {
+        switch self {
+        case .recording, .unsure: true
+        case .mutedInCall, .mutedInEdict: false
+        }
+    }
+
+    /// A word for the log: the state, never the app's name.
+    public var logWord: String {
+        switch self {
+        case .recording: "recording"
+        case .mutedInCall: "muted-in-call"
+        case .mutedInEdict: "muted-in-edict"
+        case .unsure: "recording-mute-unreadable"
+        }
+    }
 
     /// One line for the board, or `nil` while recording normally.
     public var sentence: String? {
@@ -90,8 +107,8 @@ public enum MeetingMicStatus: Sendable, Hashable {
         case .mutedInCall(let app): "Muted in \(app) — Edict is not recording you."
         case .mutedInEdict: "Muted in Edict — not recording you."
         case .unsure(let app):
-            "Edict can't see whether you're muted in \(app), so it is not recording you. "
-                + "Choose RECORD ME to record yourself anyway."
+            "Edict can't see whether you're muted in \(app), so it is recording you the whole time. "
+                + "Choose MUTE ME to stop."
         }
     }
 }
@@ -172,6 +189,35 @@ public struct MicHoldingBuffer<Payload> {
 }
 
 extension MicHoldingBuffer: Sendable where Payload: Sendable {}
+
+// MARK: - The gain for a microphone in its raw array mode
+
+/// How much the folded channels of a multi-channel microphone are lifted.
+///
+/// A built-in microphone held by another app's voice processing delivers its raw capsules, whose
+/// room noise measured 21.7 dB below the same room through the microphone in its normal mode
+/// (RECON, "The microphone during a call that uses voice processing"). Speech at that level
+/// leaves a 16-bit recording a handful of steps to live in, so the fold lifts it by `most` (20 dB).
+///
+/// The lift never clips: a buffer whose peak would pass `ceiling` gets only as much gain as fits,
+/// at once, and the gain then climbs back by `recovery` a buffer — so a four-input interface with
+/// real levels on it is turned down rather than flattened. Pure; the audio thread owns one.
+public struct ArrayMicGain: Sendable, Hashable {
+    public static let most: Float = 10
+    public static let ceiling: Float = 0.9
+    public static let recovery: Float = 1.05
+
+    public private(set) var gain: Float = most
+
+    public init() {}
+
+    /// The gain for a buffer whose folded peak, before gain, is `peak`.
+    public mutating func next(peak: Float) -> Float {
+        let fits = peak > 0 ? Self.ceiling / peak : Self.most
+        gain = min(Self.most, fits, gain * Self.recovery)
+        return gain
+    }
+}
 
 // MARK: - A microphone that delivers only silence
 

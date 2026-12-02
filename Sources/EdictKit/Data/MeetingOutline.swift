@@ -48,10 +48,18 @@ public enum MeetingOutline {
     public static let minutesPerTopic = 12.0
     /// The most topics a meeting's notes have.
     public static let maxTopics = 8
+    /// Minutes per topic in a short meeting, and the most topics that rule alone gives.
+    public static let shortMinutesPerTopic = 4.0
+    public static let shortMeetingTopics = 3
     /// The words in one stretch when a transcript is cut up for notes after the call.
     public static let stretchWords = 400
     /// A turn longer than this is cut at sentence ends first, so no stretch is one endless turn.
     public static let turnWords = 200
+    /// The smallest stretch: a short transcript is cut finer, so that it still gives several cards
+    /// for the topics to be cut from. At 400 a nine-minute call was two stretches.
+    public static let shortStretchWords = 150
+    /// The stretches a transcript is cut into at least, where it is long enough to allow it.
+    public static let fewestStretches = 6
     /// The share of the shorter item's telling words the longer must hold for the two to be one.
     public static let sameItem = 0.75
 
@@ -136,11 +144,16 @@ public enum MeetingOutline {
 
     // MARK: At the end
 
-    /// How many topics the closing pass cuts a meeting into.
+    /// How many topics the closing pass cuts a meeting into: one for about every twelve minutes,
+    /// but a short meeting gets one for every four, up to three. A nine-minute call (2026-12-02)
+    /// covered a start date, a product, a postponed project and a price; as one topic of five
+    /// points it lost half of them.
     public static func topicCount(cards: Int, duration: TimeInterval) -> Int {
         guard cards > 0 else { return 0 }
-        let byLength = Int((duration / 60 / minutesPerTopic).rounded(.up))
-        return min(cards, min(maxTopics, max(1, byLength)))
+        let minutes = duration / 60
+        let byLength = Int((minutes / minutesPerTopic).rounded(.up))
+        let whenShort = min(shortMeetingTopics, Int((minutes / shortMinutesPerTopic).rounded(.up)))
+        return min(cards, min(maxTopics, max(1, byLength, whenShort)))
     }
 
     /// Cut `texts` — one per card, in order — into `count` runs, each a topic, with the cuts where
@@ -286,6 +299,36 @@ public enum MeetingOutline {
         let rest = current.trimmingCharacters(in: .whitespaces)
         if !rest.isEmpty { result.append(rest) }
         return result
+    }
+
+    /// The words in a stretch for a transcript of `words` words: `stretchWords`, less for a
+    /// transcript that would otherwise be fewer than `fewestStretches` stretches, never under
+    /// `shortStretchWords`.
+    public static func stretchWords(forTranscriptOf words: Int) -> Int {
+        min(stretchWords, max(shortStretchWords, words / fewestStretches))
+    }
+
+    /// An after-call transcript as the lines its notes are written from: long turns cut at
+    /// sentence ends, to half a stretch at most.
+    public static func noteLines(_ lines: [MeetingLine]) -> [MeetingLine] {
+        let size = stretchWords(forTranscriptOf: lines.reduce(0) { $0 + $1.wordCount })
+        return split(lines, maxWords: min(turnWords, size / 2))
+    }
+
+    /// An after-call transcript in the stretches that are each noted on a card.
+    ///
+    /// A last stretch under a third of the size is joined to the one before it. Left alone, the
+    /// closing "Okay, I will check that, thank you" of a real call (2026-12-03) became a card and
+    /// then a topic of its own, and with so little to go on the model wrote about the word
+    /// "Language" in its own prompt.
+    public static func noteStretches(_ lines: [MeetingLine]) -> [[MeetingLine]] {
+        let size = stretchWords(forTranscriptOf: lines.reduce(0) { $0 + $1.wordCount })
+        var out = stretches(noteLines(lines), maxWords: size)
+        if out.count > 1, let tail = out.last, tail.reduce(0, { $0 + $1.wordCount }) < size / 3 {
+            out.removeLast()
+            out[out.count - 1] += tail
+        }
+        return out
     }
 
     /// `lines` in consecutive stretches of at most `maxWords` words, each to be noted on its own.

@@ -363,9 +363,9 @@ public final class CallAudioTap: @unchecked Sendable {
 
     /// Frames per second of host time, against the rate the format claims.
     ///
-    /// Measured over windows of `window` seconds. A rate more than 10 % away from the claim is
-    /// snapped to the nearest standard rate and returned once; the next window measures against
-    /// that. Ten percent because drift compensation moves the rate by fractions of a percent, and a
+    /// Measured over windows of `window` seconds. A rate more than 10 % away from the claim in two
+    /// windows running is snapped to the nearest standard rate and returned once; the next window
+    /// measures against that. Ten percent because drift compensation moves the rate by fractions of a percent, and a
     /// wrong label is off by a factor of two or more.
     struct RateWatch: Sendable {
         static let window: Double = 2.0
@@ -376,6 +376,8 @@ public final class CallAudioTap: @unchecked Sendable {
         private(set) var claimed: Double
         private var start: Double?
         private var frames = 0
+        /// A rate one window measured and the next has yet to confirm.
+        private var candidate: Double?
 
         init(claimed: Double) { self.claimed = claimed }
 
@@ -396,9 +398,23 @@ public final class CallAudioTap: @unchecked Sendable {
             let measured = Double(frames) / elapsed
             start = hostSeconds
             frames = count
-            guard abs(measured / claimed - 1) > 0.10 else { return nil }
+            guard abs(measured / claimed - 1) > 0.10 else {
+                candidate = nil
+                return nil
+            }
             let snapped = Self.standardRates.min { abs($0 - measured) < abs($1 - measured) } ?? measured
-            guard snapped != claimed else { return nil }
+            guard snapped != claimed else {
+                candidate = nil
+                return nil
+            }
+            // Two windows running, not one. When a call ends the frames stop part-way through a
+            // window, which measures as a lower rate: on 2026-12-02 one meeting was relabelled
+            // 88 200 Hz for its last nine seconds and another 48 000 and back within two.
+            guard candidate == snapped else {
+                candidate = snapped
+                return nil
+            }
+            candidate = nil
             claimed = snapped
             return snapped
         }

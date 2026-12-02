@@ -525,6 +525,26 @@ from `Engine/`. Four rules hold:
   trusted with either — RECON, "Meeting notes by topic", has what asking it to choose measured.
 - `stage` says which transcript the notes were written from: `.live` while recording, `.closed` at
   Stop, `.accurate` once the after-call transcript has been re-read. The board states it.
+- `MeetingNotes.overview` holds the key points, one to a line (2026-12-03). Nothing splits it by
+  hand: `highlights` is the list a reader is shown — and reads an older prose overview as its
+  sentences — and `overviewLine` is the one line `MeetingRecord.summary` mirrors.
+
+**Capture and the after-call pass** (2026-12-03). `Engine/ChannelFold.swift` is **engine**. Four
+rules, each bought with a lost recording (RECON, "The microphone during a call that uses voice
+processing"):
+
+- **No converter is handed more than two channels.** Anything wider is folded by `ChannelFold`
+  first: `AVAudioConverter` returns silence for three discrete channels and reports no error. This
+  holds for the meeting microphone, `MeetingChunker` and dictation's `CaptureNode`; a new capture
+  path folds too.
+- **An unreadable mute state records.** `MeetingMicStatus.unsure` is a recording state with a
+  sentence on the board, not a silent one. Only a mute Edict can read, or MUTE ME, stops the
+  user's track.
+- **After-call passes queue** (`MeetingController.queueAccuratePass`): one at a time, none during a
+  recording, and a recording sets the running one aside instead of cancelling it for good.
+  `MeetingAccuratePass.waiting` is the state in between.
+- **What the log must be able to say afterwards is `notice`.** `info` is not stored, and a fault
+  found a day later was undecidable for it. State words and counts only, as everywhere.
 
 **Scripting, voices, marks and the watch folder** (2026-12-01) follow the same rule.
 `Data/FillerFilter.swift`, `Data/SpokenMarks.swift`, `Data/MeetingVoices.swift`,

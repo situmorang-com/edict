@@ -98,6 +98,10 @@ public enum MeetingNotesCheck {
         var keptActions: [MeetingAction] = []
         for action in actions {
             guard let text = keep(action.text) else { continue }
+            // "Check that", "send it": a task that does not say what. Measured on a real call
+            // (2026-12-03), where "check that" was one of two follow-ups. Nothing to keep, even
+            // as a point.
+            if isVagueTask(text) { firings[.placeholder, default: 0] += 1; continue }
             var owner = verifiedOwner(action.owner, in: source)
             // A name said somewhere in the stretch is not the owner of every task in it: it has to
             // be in the sentence that took the task on. Measured 2026-12-02: "I will nominate the
@@ -135,6 +139,13 @@ public enum MeetingNotesCheck {
             item = String(item[match.range.upperBound...])
         }
         return TextRefiner.stripLeadingEnumerator(item)
+    }
+
+    /// A task of three words or fewer whose object is only a pronoun: "check that", "kirim itu".
+    static func isVagueTask(_ item: String) -> Bool {
+        let words = normalized(item).split(separator: " ").map(String.init)
+        guard words.count <= 3, let last = words.last else { return false }
+        return ["that", "it", "this", "them", "those", "these", "itu", "ini", "tersebut"].contains(last)
     }
 
     static func isPlaceholder(_ item: String) -> Bool {
@@ -209,6 +220,8 @@ public enum MeetingNotesCheck {
 
     private static let ownCue = pattern(
         #"\bi\s*('ll|’ll| will| shall)\b|\b(i'm|i’m|i am) (going to|gonna)\b|\blet me\b"#
+            // "Maybe I can just contact you again for that": an offer to do a thing afterwards.
+            + #"|\bi (can|could)( just)? (contact|call|email|message|send|check|confirm|update|ask)\b"#
             + #"|\b(saya|aku|gue|gua)\b(\s+\p{L}+){0,2}\s+(akan|mau|bakal)\b|\b(nanti|biar|akan) (saya|aku|gue|gua)\b"#,
         ignoringCase: true
     )
@@ -224,13 +237,24 @@ public enum MeetingNotesCheck {
     ]
 
     private static let askedCue = pattern(
-        #"\b(can|could|would) you\b|\b(bisa|boleh) (tolong|minta|bantu)\b|\bminta tolong\b"#, ignoringCase: true
+        #"\b(can|could|would) you\b|\b(bisa|boleh) (tolong|minta|bantu)\b|\bminta tolong\b"#
+            // Asking to be told something afterwards. Measured 2026-12-02 on a client call: "please
+            // just let me know how much the dedicated service is" was the meeting's one real
+            // follow-up, and with no day named it had been demoted to a point.
+            + #"|\blet (me|us) know\b|\b(kabari|kasih tahu|beri tahu|infokan)\b"#,
+        ignoringCase: true
+    )
+    /// "Let me know if you have any questions" closes a meeting; it asks for nothing.
+    private static let courtesy = pattern(
+        #"\blet (me|us) know if (you have|you’ve|you've|there(’s|'s| is| are)|any|anything|needed|necessary)\b"#,
+        ignoringCase: true
     )
     /// "Can you hear me", "can you see my screen": asked, but not for anything after the meeting.
     private static let askedAside: Set<String> = ["hear", "see", "all", "guys", "imagine", "believe", "tell", "repeat", "say", "dengar", "lihat"]
 
     private static let flaggedCue = pattern(
-        #"\baction (item|point)s?\b|\bfollow up (with|on)\b|\b(i|we)('ll|’ll| will| can| need to| have to) follow up\b|\btake (it|that|this) offline\b"#,
+        #"\baction (item|point)s?\b|\bfollow up (with|on)\b|\b(i|we)('ll|’ll| will| can| need to| have to) follow up\b|\btake (it|that|this) offline\b"#
+            + #"|\b(get|getting|come|coming) back to (you|me|us)\b|\bcontact (you|me|us) again\b"#,
         ignoringCase: true
     )
 
@@ -296,8 +320,10 @@ public enum MeetingNotesCheck {
             if let first = words(after: match, in: sentence, count: 1).first, presenting.contains(first) { continue }
             return .own
         }
+        let polite = !matches(courtesy, in: sentence).isEmpty
         for match in matches(askedCue, in: sentence) {
             if let first = words(after: match, in: sentence, count: 1).first, askedAside.contains(first) { continue }
+            if polite, let range = Range(match.range, in: sentence), sentence[range].lowercased().hasPrefix("let") { continue }
             return .asked
         }
         if assignee(in: sentence, source: source) != nil { return .named }
@@ -690,39 +716,52 @@ public enum MeetingNotesCheck {
         return names
     }
 
-    // MARK: Summary
+    // MARK: Key points
 
-    struct SummaryVerdict {
-        var result: Result<String, MeetingNotesFailure>
+    struct HighlightsVerdict {
+        var result: Result<[String], MeetingNotesFailure>
         var firings: [Firing: Int]
     }
 
-    /// Clean the model's overview, then hold it to the notes it was written from (`basis`): no
-    /// figure that is not in them, the same language, and at most `wordLimit` words. Over the limit,
-    /// a first attempt fails so the caller can ask for a shorter one; the final attempt is cut.
-    static func vetSummary(_ raw: String, basis: String, wordLimit: Int, finalAttempt: Bool = true) -> SummaryVerdict {
+    /// Hold the overview's key points to the notes they were written from (`basis`): the same
+    /// language, no figure the notes do not hold, nothing said twice, none longer than
+    /// `wordLimit`, at most `limit`. A point that fails is dropped; the answer fails only when it
+    /// is in another language or nothing is left.
+    static func vetHighlights(_ raw: [String], basis: String, limit: Int, wordLimit: Int) -> HighlightsVerdict {
         var firings: [Firing: Int] = [:]
-        let summary = tidySummary(raw)
-        guard !summary.isEmpty else {
-            return SummaryVerdict(result: .failure(.failed("The overview came back empty. The previous one was kept.")), firings: firings)
+        // A model that answers with one paragraph has still answered: its sentences are the points.
+        let items = raw.count == 1 ? MeetingOutline.sentences(in: tidySummary(raw[0])) : raw
+        let cleaned = items.map(tidyItem).filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else {
+            return HighlightsVerdict(result: .failure(.failed("The key points came back empty. The previous ones were kept.")), firings: firings)
         }
-        if TextRefiner.languageDrifted(from: basis, to: summary) {
+        if TextRefiner.languageDrifted(from: basis, to: cleaned.joined(separator: " ")) {
             firings[.languageDrift] = 1
-            return SummaryVerdict(result: .failure(.languageDrifted), firings: firings)
+            return HighlightsVerdict(result: .failure(.languageDrifted), firings: firings)
         }
-        if unsupportedNumber(in: summary, supported: supportedNumbers(in: basis)) != nil {
-            firings[.summaryNumber] = 1
-            return SummaryVerdict(result: .failure(.inventedNumber), firings: firings)
+        let supported = supportedNumbers(in: basis)
+        var kept: [String] = []
+        for item in cleaned {
+            if isPlaceholder(item) { firings[.placeholder, default: 0] += 1; continue }
+            if isDuplicate(item, of: kept) || kept.contains(where: { MeetingOutline.same($0, item) }) {
+                firings[.duplicate, default: 0] += 1
+                continue
+            }
+            if unsupportedNumber(in: item, supported: supported) != nil { firings[.summaryNumber, default: 0] += 1; continue }
+            if CleanUpCheck.words(in: item).count > wordLimit {
+                firings[.summaryTrimmed, default: 0] += 1
+                kept.append(trimmed(item, toWords: wordLimit))
+                continue
+            }
+            kept.append(item)
         }
-        guard CleanUpCheck.words(in: summary).count > wordLimit else {
-            return SummaryVerdict(result: .success(summary), firings: firings)
+        guard !kept.isEmpty else {
+            return HighlightsVerdict(result: .failure(.inventedNumber), firings: firings)
         }
-        firings[.summaryTrimmed] = 1
-        if !finalAttempt {
-            return SummaryVerdict(result: .failure(.failed("The overview ran too long. The previous one was kept.")), firings: firings)
-        }
-        return SummaryVerdict(result: .success(trimmed(summary, toWords: wordLimit)), firings: firings)
+        return HighlightsVerdict(result: .success(Array(kept.prefix(limit))), firings: firings)
     }
+
+    // MARK: Summary text
 
     /// One paragraph of prose: a leading "Here is the recap:" line, markdown bullets and emphasis,
     /// and wrapping quotes removed.

@@ -63,12 +63,42 @@ struct MeetingOutlineTests {
         #expect(!MeetingOutline.joinsOpenTopic(Array(cards[...2]), lines: lines, open: first), "the third stretch is the next subject")
     }
 
+    @Test("A short transcript is cut into finer stretches, a long one into stretches of 400 words")
+    func stretchSize() {
+        #expect(MeetingOutline.stretchWords(forTranscriptOf: 458) == 150)
+        #expect(MeetingOutline.stretchWords(forTranscriptOf: 1_500) == 250)
+        #expect(MeetingOutline.stretchWords(forTranscriptOf: 15_668) == 400)
+        // Nine minutes of one voice in two long turns: several stretches, none over the size.
+        let sentence = "We can start the managed service in February and discuss the rest after that. "
+        let turn = String(repeating: sentence, count: 16)   // 224 words
+        let lines = [
+            MeetingLine(speaker: .others, start: 0, end: 250, text: turn),
+            MeetingLine(speaker: .others, start: 260, end: 520, text: turn),
+        ]
+        let stretches = MeetingOutline.noteStretches(lines)
+        #expect(stretches.count >= 3)
+        #expect(stretches.allSatisfy { $0.reduce(0) { $0 + $1.wordCount } <= 150 })
+        #expect(stretches.flatMap { $0 }.reduce(0) { $0 + $1.wordCount } == lines.reduce(0) { $0 + $1.wordCount })
+
+        // A few closing words do not get a stretch, and so a card and a topic, of their own.
+        let goodbye = MeetingLine(speaker: .others, start: 530, end: 536, text: "Okay, I will check that. Thank you.")
+        let withTail = MeetingOutline.noteStretches(lines + [goodbye])
+        #expect(withTail.count == stretches.count)
+        #expect(withTail.last?.last?.text == goodbye.text)
+    }
+
     // MARK: At the end
 
-    @Test("One topic for about every twelve minutes, at most eight, never more than there are cards")
+    @Test("One topic for about every twelve minutes, at most eight, never more than there are cards; a short meeting gets up to three")
     func topicCount() {
         #expect(MeetingOutline.topicCount(cards: 0, duration: 600) == 0)
-        #expect(MeetingOutline.topicCount(cards: 3, duration: 600) == 1)
+        // Short meetings: one topic for every four minutes, up to three.
+        #expect(MeetingOutline.topicCount(cards: 3, duration: 600) == 3)
+        #expect(MeetingOutline.topicCount(cards: 5, duration: 9 * 60) == 3)
+        #expect(MeetingOutline.topicCount(cards: 5, duration: 5 * 60) == 2)
+        #expect(MeetingOutline.topicCount(cards: 5, duration: 3 * 60) == 1)
+        #expect(MeetingOutline.topicCount(cards: 2, duration: 9 * 60) == 2)
+        #expect(MeetingOutline.topicCount(cards: 12, duration: 30 * 60) == 3)
         #expect(MeetingOutline.topicCount(cards: 20, duration: 40 * 60) == 4)
         #expect(MeetingOutline.topicCount(cards: 60, duration: 120 * 60) == 8)
         #expect(MeetingOutline.topicCount(cards: 60, duration: 180 * 60) == 8)
