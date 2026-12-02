@@ -508,6 +508,7 @@ rules hold across them: a meeting's text never goes into `history.json` or a log
 
 **Scripting, voices, marks and the watch folder** (2026-12-01) follow the same rule.
 `Data/FillerFilter.swift`, `Data/SpokenMarks.swift`, `Data/MeetingVoices.swift`,
+`Data/MeetingEcho.swift` (2026-12-02),
 `Data/HistoryReader.swift` and `Data/EdictCommandLine.swift` are **data**, all pure;
 `Engine/WatchFolder.swift` is **engine**. Two things sit outside `EdictKit` on purpose:
 `Sources/Edict/Intents.swift`, because Shortcuts metadata is extracted from the app's own module,

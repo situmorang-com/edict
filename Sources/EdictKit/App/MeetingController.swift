@@ -41,6 +41,9 @@ public final class MeetingController {
     @ObservationIgnored private var notesTask: Task<Void, Never>?
     @ObservationIgnored private var notesInFlight = false
     @ObservationIgnored private var forceNotes = false
+    /// How many microphone lines of this meeting were the call heard through the speakers. A count
+    /// for the log; the lines themselves are gone.
+    @ObservationIgnored private var echoLinesDropped = 0
     @ObservationIgnored private var accurateTask: Task<Void, Never>?
     @ObservationIgnored private let windows = MeetingWindows()
     @ObservationIgnored private var endCountdown: Task<Void, Never>?
@@ -184,6 +187,7 @@ public final class MeetingController {
         )
         let state = MeetingLiveState(record: record)
         live = state
+        echoLinesDropped = 0
         windows.attachBoard(state: state, actions: boardActions())
         windows.showBoard()
         detector?.recordingStarted(app)
@@ -273,10 +277,36 @@ public final class MeetingController {
                 line.text = FillerFilter.strip(line.text, localeIdentifier: state.record.localeIdentifier).text
                 guard !line.text.isEmpty else { return }
             }
+            // A lone "." for a breath is not a line.
+            guard !MeetingEcho.isEmpty(line.text) else { return }
+            // On speakers the microphone hears the call, and its transcriber writes the others
+            // down again as the user. The two tracks finish their lines in either order, so the
+            // check runs both ways: a microphone line against the call lines already kept, and a
+            // call line against the microphone lines it shows to be echo.
+            switch line.speaker {
+            case .me:
+                if MeetingEcho.isEcho(line, in: state.record.lines) {
+                    echoLinesDropped += 1
+                    return
+                }
+            case .others:
+                let echoed = Set(MeetingEcho.echoes(revealedBy: line, in: state.record.lines))
+                if !echoed.isEmpty {
+                    state.record.lines.removeAll { echoed.contains($0.id) }
+                    echoLinesDropped += echoed.count
+                }
+            }
             MeetingLine.insert(line, into: &state.record.lines)
             store.saveSoon(state.record)
         case .volatile(let speaker, let text):
-            state.volatile[speaker] = text
+            if speaker == .me, MeetingEcho.isEcho(
+                volatile: text, lines: state.record.lines, callVolatile: state.volatile[.others] ?? "",
+                now: Date().timeIntervalSince(state.record.startedAt)
+            ) {
+                state.volatile[.me] = ""
+            } else {
+                state.volatile[speaker] = text
+            }
         case .live(let speaker, let on):
             state.trackLive[speaker] = on
         case .problem(let speaker, let sentence):
@@ -575,7 +605,7 @@ public final class MeetingController {
         } catch {
             Log.data.error("meeting save failed")
         }
-        Log.engine.notice("meeting finished: \(state.record.lines.count, privacy: .public) lines, \(state.record.cards.count, privacy: .public) cards")
+        Log.engine.notice("meeting finished: \(state.record.lines.count, privacy: .public) lines, \(state.record.cards.count, privacy: .public) cards, \(self.echoLinesDropped, privacy: .public) microphone lines dropped as echo")
         runAccuratePass(state)
     }
 

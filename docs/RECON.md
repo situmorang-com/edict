@@ -1355,7 +1355,8 @@ repeat a figure, an action is sometimes dropped.
   `AXManualAccessibility` while they use the microphone, and a Meet tab is also recognised by its
   "Meet – abc-defg-hij" window title; neither has been seen to work.
 - Echo: on speakers the microphone track hears the others too. Voice processing exists as an
-  option in `MeetingRecorder` and is off; unmeasured.
+  option in `MeetingRecorder` and is off; unmeasured. The live transcript is now filtered by text
+  instead — see "Echo — the microphone hearing the call".
 - An import in another language during a meeting could release the meeting's locale reservation
   (`SpeechEngine` keeps a budget); pinning it is not done.
 
@@ -1497,3 +1498,37 @@ engine already writes: it would write each one twice.
 - A human voice, for any row above. A synthetic voice says a command word clearly and evenly.
 - Whether the engine attaches the mark to "literal" as consistently for a person as it did here.
 - Neither switch has been used in a real dictation.
+
+## Echo — the microphone hearing the call (2026-12-02)
+
+A live Teams call, the Mac's built-in speakers as output and its built-in microphone as input, no
+headphones. Every line of the others appeared twice in the live transcript: once from the call's
+own sound ("Them") and once from the microphone ("You").
+
+Measured on a copy of that meeting's `meeting.json` while it was still recording, with
+`EDICT_ECHO_MEETING=<file> swift test --filter MeetingEchoCorpus`, which prints counts only:
+
+- 47 call lines, 43 microphone lines.
+- 41 microphone lines had 0.67–1.00 of their words, in order, in the call lines spoken at the same
+  time. One was a lone full stop. One was covered 0.00.
+- 485 words in the 41 echoed lines, 4 in the one that was not.
+- The microphone line started a median 0.1 s before the call line it repeated (Python over the same
+  file, 17 matched pairs at an earlier moment of the call; the largest gap, 5.6 s, was one
+  microphone line running two call lines together).
+
+`MeetingEcho` drops a microphone line when 0.6 of its words are in the call lines overlapping it
+(1.0 s of slack after it, 0.5 s before), in both arrival orders, and hides the still-forming
+microphone text on the same test.
+
+### Not verified
+
+- The "kept" side rests on one line: the user hardly spoke on that call, so how often the guard
+  drops something the user really said is not measured. A reply repeating the other person's words
+  after they stop is kept by construction (unit test), not by measurement.
+- Talking over the others: the microphone line is then a mix and is kept or dropped whole.
+- The guard in the running app. It was written during that call and could not be installed while
+  the call was being recorded.
+- Other languages, headphones (expected: nothing matches, nothing dropped), and the hand-started
+  "all system audio" recording.
+- The recording itself is unchanged: `me.m4a` still contains the others, so the after-call Whisper
+  pass hears them on both tracks. Apple's echo canceller remains off and unmeasured.
