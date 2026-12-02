@@ -20,13 +20,22 @@ public enum MeetingNotesCheck {
         case ownerDropped
         /// The answer came back in another language.
         case languageDrift
-        /// The summary held a figure that is in neither the previous summary nor the card.
+        /// The overview held a figure that is nowhere in the notes it was written from.
         case summaryNumber
         /// The summary ran past its word limit: asked again shorter, or, on the second attempt, cut at
         /// sentence boundaries.
         case summaryTrimmed
         /// The model judged the stretch to be only small talk, so the card was left empty.
         case smallTalk
+        /// A topic's title was a sentence, a placeholder or held a figure nobody said, and was left
+        /// off; the topic stands under its times.
+        case titleDropped
+        /// The model's topic could not be used, so the topic was made from its cards' own items.
+        case plainTopic
+        /// A "task" nobody in the stretch took on or was asked to do: kept as a point instead.
+        case notCommitted
+        /// A "decision" nobody in the stretch agreed to: kept as a point instead.
+        case notAgreed
     }
 
     // MARK: Card
@@ -38,18 +47,40 @@ public enum MeetingNotesCheck {
         var firings: [Firing: Int]
     }
 
+    /// The most points a card keeps: the model's three, and room for "decisions" and "tasks" that
+    /// turned out to be neither.
+    static let cardPoints = 6
+
     /// Drop what the stretch does not support. Decisions and actions are vetted before points, so a
     /// point that only restates a decision on the same card is the one that goes.
+    ///
+    /// With `said` — the stretch, a line at a time — a decision has to have been agreed and a task
+    /// taken on (``isAgreed(_:in:)``, ``isCommitted(_:in:source:)``). One that was not is still
+    /// something that was said, so it is kept as a point, after the model's own.
     static func vet(
         points: [String],
         decisions: [String],
         actions: [MeetingAction],
         source: String,
-        earlier: [String]
+        earlier: [String],
+        said: [String]? = nil
     ) -> VettedCard {
         var firings: [Firing: Int] = [:]
         let supported = supportedNumbers(in: source)
         var seen = earlier
+        var points = points
+        var decisions = decisions
+        var actions = actions
+        if let said {
+            let sentences = said.flatMap(MeetingOutline.sentences(in:))
+            let loose = decisions.filter { !isAgreed($0, in: sentences) }
+            decisions.removeAll { loose.contains($0) }
+            let untaken = actions.filter { !isCommitted($0.text, in: sentences, source: source) }
+            actions.removeAll { untaken.contains($0) }
+            if !loose.isEmpty { firings[.notAgreed] = loose.count }
+            if !untaken.isEmpty { firings[.notCommitted] = untaken.count }
+            points += loose + untaken.map(\.text)
+        }
 
         func keep(_ raw: String) -> String? {
             let item = tidyItem(raw)
@@ -63,16 +94,29 @@ public enum MeetingNotesCheck {
         }
 
         let keptDecisions = decisions.compactMap(keep).prefix(3)
+        let sentences = said?.flatMap(MeetingOutline.sentences(in:))
         var keptActions: [MeetingAction] = []
         for action in actions {
             guard let text = keep(action.text) else { continue }
-            let owner = verifiedOwner(action.owner, in: source)
+            var owner = verifiedOwner(action.owner, in: source)
+            // A name said somewhere in the stretch is not the owner of every task in it: it has to
+            // be in the sentence that took the task on. Measured 2026-12-02: "I will nominate the
+            // two customers" was given to Budi, who was named two sentences on. And the other way:
+            // a task said of somebody by name is theirs, whether or not the model filled the name
+            // in — on a two-hour briefing it filled in none of 18.
+            if let sentences, let taken = Self.taken(action.text, in: sentences, source: source) {
+                if let name = owner {
+                    let first = name.split(separator: " ").first.map(String.init) ?? name
+                    if !CleanUpCheck.containsWholePhrase(normalized(taken.sentence), normalized(first)) { owner = nil }
+                }
+                if owner == nil, taken.kind == .named { owner = assignee(in: taken.sentence, source: source) }
+            }
             if action.owner.map({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) == true, owner == nil {
                 firings[.ownerDropped, default: 0] += 1
             }
             keptActions.append(MeetingAction(text: text, owner: owner))
         }
-        let keptPoints = points.compactMap(keep).prefix(3)
+        let keptPoints = points.compactMap(keep).prefix(said == nil ? 3 : cardPoints)
         return VettedCard(points: Array(keptPoints), decisions: Array(keptDecisions), actions: Array(keptActions.prefix(4)), firings: firings)
     }
 
@@ -128,6 +172,257 @@ public enum MeetingNotesCheck {
             if shared / union >= 0.8 { return true }
         }
         return false
+    }
+
+    // MARK: Said, or only noted
+
+    /// How a task was taken on where it was said. `nil` — not at all — is the common case in a
+    /// meeting where somebody explains how things work.
+    ///
+    /// Why this is checked in code. Measured 2026-12-02 on a synthetic briefing in which a programme
+    /// manager explains rules ("no work before approval", "claim within forty-five days") and three
+    /// things are actually taken on: the model listed eight "tasks", six of them rules, and twelve
+    /// "decisions", all of them rules — with the guide saying, in so many words, that a rule is not
+    /// a task. Asked afterwards to pick the real tasks out of such a list, it kept one of three and
+    /// two rules. What does tell them apart is how they were said: a rule is stated, a task is
+    /// taken on.
+    ///
+    /// Two strengths, because "we will" is not "I will". A presenter says "we will review each
+    /// nomination within three days" about how a programme runs; nobody is taking anything on.
+    /// So what one person says they will do, asks of the person they are talking to, or says of
+    /// somebody by name, counts by itself; "we will", "they will", "I need to" and "please" count
+    /// only with a time to have it done by. Counted on a two-hour briefing (2026-12-02, cards over
+    /// the after-call transcript): with every cue counting alike 39 "tasks" passed; with the two
+    /// strengths, 18 — 13 on "I'll" or "let me" and 5 on a name.
+    enum Commitment: String, Sendable, Hashable, CaseIterable {
+        /// "I'll send it", "let me check", "saya akan cek".
+        case own
+        /// "Can you send me the deck?"
+        case asked
+        /// "Budi will check", "nanti Budi yang kirim".
+        case named
+        /// "That's an action item", "I'll follow up with them".
+        case flagged
+        /// "We'll send the quote by Friday", "please confirm this week".
+        case dated
+    }
+
+    private static let ownCue = pattern(
+        #"\bi\s*('ll|’ll| will| shall)\b|\b(i'm|i’m|i am) (going to|gonna)\b|\blet me\b"#
+            + #"|\b(saya|aku|gue|gua)\b(\s+\p{L}+){0,2}\s+(akan|mau|bakal)\b|\b(nanti|biar|akan) (saya|aku|gue|gua)\b"#,
+        ignoringCase: true
+    )
+
+    /// What follows "I'll" or "let me" when a speaker is only saying what they are about to say or
+    /// show: "I'll walk you through", "let me share my screen", "let me know".
+    private static let presenting: Set<String> = [
+        "explain", "show", "walk", "share", "go", "talk", "start", "begin", "move", "skip", "come", "touch", "cover",
+        "repeat", "say", "mention", "present", "recap", "summarise", "summarize", "tell", "stop", "pause",
+        "continue", "jump", "open", "pull", "read", "answer", "know", "see", "think", "switch", "scroll", "zoom",
+        "click", "type", "highlight", "jelaskan", "tunjukkan", "mulai", "lanjut", "bahas", "coba", "lihat", "ulang",
+        "buka",
+    ]
+
+    private static let askedCue = pattern(
+        #"\b(can|could|would) you\b|\b(bisa|boleh) (tolong|minta|bantu)\b|\bminta tolong\b"#, ignoringCase: true
+    )
+    /// "Can you hear me", "can you see my screen": asked, but not for anything after the meeting.
+    private static let askedAside: Set<String> = ["hear", "see", "all", "guys", "imagine", "believe", "tell", "repeat", "say", "dengar", "lihat"]
+
+    private static let flaggedCue = pattern(
+        #"\baction (item|point)s?\b|\bfollow up (with|on)\b|\b(i|we)('ll|’ll| will| can| need to| have to) follow up\b|\btake (it|that|this) offline\b"#,
+        ignoringCase: true
+    )
+
+    private static let weakCue = pattern(
+        #"\b(we|they|he|she|you)\s*('ll|’ll| will| shall)\b|\b(we're|we’re|we are|they're|he's|she's) (going to|gonna)\b"#
+            + #"|\b(i|we|you) (need|have) to\b|\bplease\b|\bsend (us|me|them)\b"#
+            + #"|\b(kami|kita)\b(\s+\p{L}+){0,2}\s+(akan|mau|bakal|harus|perlu)\b|\btolong\b|\bmohon\b|\bnanti\b"#,
+        ignoringCase: true
+    )
+
+    /// A time to have a thing done by.
+    private static let timeCue = pattern(
+        #"\b(by|before|until|on) (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"#
+            + #"|\b(by|before) ((the )?end of|next|this|tomorrow|tonight|today)\b"#
+            + #"|\btomorrow\b|\btonight\b|\b(this|next) week\b|\bafter (this|the|today's|today’s) (call|meeting|session)\b"#
+            + #"|\bbesok\b|\blusa\b|\bminggu (ini|depan)\b|\bpaling lambat\b|\b(setelah|habis) (rapat|meeting)\b"#
+            + #"|\bsebelum (hari )?(senin|selasa|rabu|kamis|jumat|sabtu|minggu)\b|\bhari (senin|selasa|rabu|kamis|jumat|sabtu|minggu)\b"#,
+        ignoringCase: true
+    )
+
+    /// A named person being given something to do: "Budi will check", "Budi akan kirim". The name is
+    /// then checked to be one (``saidAsName(_:in:)``), since "Payment will follow" has the same shape.
+    private static let assignment = pattern(
+        #"\b(\p{Lu}\p{L}+(?: \p{Lu}\p{L}+)?) (?:will|shall|is going to|to|akan|yang|bakal)\b"#,
+        ignoringCase: false
+    )
+
+    /// The person a sentence gives something to do, if it names one. A company or a place is not
+    /// a person: "Northwind will pay within sixty days" is how a programme runs.
+    static func assignee(in sentence: String, source: String) -> String? {
+        let notPeople = Set(names(in: source, tagged: [.organizationName, .placeName]).map(normalized))
+        for match in matches(assignment, in: sentence) {
+            guard let range = Range(match.range(at: 1), in: sentence) else { continue }
+            let full = String(sentence[range])
+            // "And Budi will": the first capital may only be the sentence opening.
+            let candidates = [full] + (full.contains(" ") ? [String(full.split(separator: " ").last ?? "")] : [])
+            for name in candidates where !notNames.contains(normalized(name)) && !notPeople.contains(normalized(name)) {
+                if saidAsName(name, in: source) { return name }
+            }
+        }
+        return nil
+    }
+
+    /// People agreeing among themselves: "agreed", "let's go with", "that works", "sepakat". Not
+    /// "the customer has to agree" or "a decision is needed", which are how a rule talks.
+    private static let agreement = pattern(
+        #"\bagreed\b|\b(i|we|i'd|we'd) agree\b|\bwe(’ve|'ve| have)? decided\b|\b(i|we)('ll|’ll| will) go with\b|\bgo ahead (with|and)\b"#
+            + #"|\blet(’|')s (agree|go with|do (that|it|this)|keep|stick with|use|set|make it|say|plan (on|for)|settle|confirm|lock|proceed)\b"#
+            + #"|\bthat works\b|\bworks for (me|us)\b|\bsounds good\b|\bfine by\b"#
+            + #"|\bsepakat\b|\bsetuju\b|\bdiputuskan\b|\bkita putuskan\b|\bdisepakati\b|\bjadi kita\b|\boke kita\b"#,
+        ignoringCase: true
+    )
+
+    /// The words after a match, lowercased, for the asides that undo it.
+    private static func words(after match: NSTextCheckingResult, in text: String, count: Int) -> [String] {
+        guard let range = Range(match.range, in: text) else { return [] }
+        return Array(MeetingEcho.words(String(text[range.upperBound...])).prefix(count))
+    }
+
+    /// How `sentence` takes a task on, if it does. `source` is the whole stretch, to tell a name.
+    static func commitment(in sentence: String, source: String) -> Commitment? {
+        for match in matches(ownCue, in: sentence) {
+            if let first = words(after: match, in: sentence, count: 1).first, presenting.contains(first) { continue }
+            return .own
+        }
+        for match in matches(askedCue, in: sentence) {
+            if let first = words(after: match, in: sentence, count: 1).first, askedAside.contains(first) { continue }
+            return .asked
+        }
+        if assignee(in: sentence, source: source) != nil { return .named }
+        if !matches(flaggedCue, in: sentence).isEmpty { return .flagged }
+        if !matches(weakCue, in: sentence).isEmpty, !matches(timeCue, in: sentence).isEmpty { return .dated }
+        return nil
+    }
+
+    /// `NSRegularExpression` rather than `Regex`: it can be a shared constant, which `Regex` — not
+    /// `Sendable` — cannot. The patterns are literals, so a failure to compile is a typo here.
+    private static func pattern(_ pattern: String, ignoringCase: Bool) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: ignoringCase ? [.caseInsensitive] : [])
+    }
+
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> [NSTextCheckingResult] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    /// The share of an item's telling words a sentence must hold to be where the item came from.
+    /// A third: the model notes "Obtain the Indonesia rate card from the specified person by
+    /// Friday" from "I will ask Budi Santoso to send you the Indonesia rate card by Friday".
+    static let sourceShare = 1.0 / 3.0
+    /// A reply this short, straight after the sentence an item came from, is read with it: "The
+    /// deck still needs the pricing slide." — "I'll add it tonight."
+    static let replyWords = 12
+
+    /// The sentences an item was most likely noted from, the likeliest first, each with the one
+    /// after it.
+    ///
+    /// The one after, because a thing and what is done about it are often two sentences by two
+    /// people. Not the one before: measured on the tests here, that lent a rule the "I will" of
+    /// whatever happened to be said just ahead of it.
+    static func sentences(behind item: String, in sentences: [String]) -> [(sentence: String, next: String?)] {
+        let wanted = Array(MeetingOutline.telling(item).keys)
+        guard !wanted.isEmpty else { return [] }
+        var out: [(share: Double, sentence: String, next: String?)] = []
+        for (index, sentence) in sentences.enumerated() {
+            let words = Array(MeetingOutline.telling(sentence).keys)
+            let shared = wanted.filter { word in words.contains { MeetingOutline.sameWord($0, word) } }.count
+            let share = Double(shared) / Double(wanted.count)
+            guard share >= sourceShare - 0.0001 else { continue }
+            out.append((share, sentence, index + 1 < sentences.count ? sentences[index + 1] : nil))
+        }
+        // The likeliest first; the sort is stable, so equals stay in the order they were said.
+        return out.sorted { $0.share > $1.share }.map { ($0.sentence, $0.next) }
+    }
+
+    /// A task taken on: how, and the sentence that did it.
+    struct Taken: Sendable, Hashable {
+        var kind: Commitment
+        var sentence: String
+    }
+
+    /// How a noted task was taken on where it was said: in the likeliest sentence it came from
+    /// that takes anything on, or in a short answer to one. `nil` when it was only stated.
+    ///
+    /// - Parameter source: the whole stretch, to tell a name from a noun that opens a sentence.
+    static func taken(_ item: String, in sentences: [String], source: String) -> Taken? {
+        for (sentence, next) in Self.sentences(behind: item, in: sentences) {
+            if let kind = commitment(in: sentence, source: source) { return Taken(kind: kind, sentence: sentence) }
+            if let next, next.split(whereSeparator: \.isWhitespace).count <= replyWords,
+               let kind = commitment(in: next, source: source) { return Taken(kind: kind, sentence: sentence + " " + next) }
+        }
+        return nil
+    }
+
+    static func isCommitted(_ item: String, in sentences: [String], source: String) -> Bool {
+        taken(item, in: sentences, source: source) != nil
+    }
+
+    /// Whether a noted decision was agreed where it was said: in the sentence it came from, or in
+    /// the answer to it.
+    static func isAgreed(_ item: String, in sentences: [String]) -> Bool {
+        Self.sentences(behind: item, in: sentences).contains { pair in
+            !matches(agreement, in: pair.sentence).isEmpty || pair.next.map { !matches(agreement, in: $0).isEmpty } == true
+        }
+    }
+
+    // MARK: Topic
+
+    struct VettedTopic: Sendable, Hashable {
+        var title: String
+        var points: [String]
+        var firings: [Firing: Int]
+    }
+
+    /// The most words a topic's title may run to. Asked for two to six; past this it is a sentence.
+    static let titleWords = 9
+
+    /// Hold a topic to the notes it was written from (`basis`): no point that is empty, said twice
+    /// or carrying a figure the notes do not, at most `limit` of them, and a title only if it is
+    /// one.
+    static func vetTopic(title: String, points: [String], basis: String, limit: Int) -> VettedTopic {
+        var firings: [Firing: Int] = [:]
+        let supported = supportedNumbers(in: basis)
+        var kept: [String] = []
+        for raw in points {
+            let item = tidyItem(raw)
+            if isPlaceholder(item) { firings[.placeholder, default: 0] += 1; continue }
+            // The looser test too: within one topic the model says a thing twice in other words.
+            if isDuplicate(item, of: kept) || kept.contains(where: { MeetingOutline.same($0, item) }) {
+                firings[.duplicate, default: 0] += 1
+                continue
+            }
+            if unsupportedNumber(in: item, supported: supported) != nil { firings[.unsupportedNumber, default: 0] += 1; continue }
+            kept.append(item)
+        }
+        var name = tidyTitle(title)
+        if !name.isEmpty, isPlaceholder(name) || unsupportedNumber(in: name, supported: supported) != nil
+            || name.split(separator: " ").count > titleWords {
+            name = ""
+        }
+        if name.isEmpty, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { firings[.titleDropped, default: 0] += 1 }
+        return VettedTopic(title: name, points: Array(kept.prefix(limit)), firings: firings)
+    }
+
+    /// A title as a heading: its first line, without a bullet, wrapping quotes or emphasis marks,
+    /// or a closing full stop or colon.
+    static func tidyTitle(_ raw: String) -> String {
+        let line = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let marks = CharacterSet(charactersIn: "\"“”'*#_").union(.whitespaces)
+        return tidyItem(line)
+            .replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: marks)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".:;,").union(.whitespaces))
     }
 
     // MARK: Numbers
@@ -379,7 +674,9 @@ public enum MeetingNotesCheck {
         return true
     }
 
-    private static func personalNames(in text: String) -> [String] {
+    private static func personalNames(in text: String) -> [String] { names(in: text, tagged: [.personalName]) }
+
+    private static func names(in text: String, tagged wanted: Set<NLTag>) -> [String] {
         let tagger = NLTagger(tagSchemes: [.nameType])
         tagger.string = text
         var names: [String] = []
@@ -387,7 +684,7 @@ public enum MeetingNotesCheck {
             in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType,
             options: [.omitWhitespace, .omitPunctuation, .joinNames]
         ) { tag, range in
-            if tag == .personalName { names.append(String(text[range])) }
+            if let tag, wanted.contains(tag) { names.append(String(text[range])) }
             return true
         }
         return names
@@ -400,14 +697,14 @@ public enum MeetingNotesCheck {
         var firings: [Firing: Int]
     }
 
-    /// Clean the model's recap, then hold it to the previous recap plus the card (`basis`): no
+    /// Clean the model's overview, then hold it to the notes it was written from (`basis`): no
     /// figure that is not in them, the same language, and at most `wordLimit` words. Over the limit,
     /// a first attempt fails so the caller can ask for a shorter one; the final attempt is cut.
     static func vetSummary(_ raw: String, basis: String, wordLimit: Int, finalAttempt: Bool = true) -> SummaryVerdict {
         var firings: [Firing: Int] = [:]
         let summary = tidySummary(raw)
         guard !summary.isEmpty else {
-            return SummaryVerdict(result: .failure(.failed("The recap came back empty. The previous recap was kept.")), firings: firings)
+            return SummaryVerdict(result: .failure(.failed("The overview came back empty. The previous one was kept.")), firings: firings)
         }
         if TextRefiner.languageDrifted(from: basis, to: summary) {
             firings[.languageDrift] = 1
@@ -422,7 +719,7 @@ public enum MeetingNotesCheck {
         }
         firings[.summaryTrimmed] = 1
         if !finalAttempt {
-            return SummaryVerdict(result: .failure(.failed("The recap ran too long. The previous recap was kept.")), firings: firings)
+            return SummaryVerdict(result: .failure(.failed("The overview ran too long. The previous one was kept.")), firings: firings)
         }
         return SummaryVerdict(result: .success(trimmed(summary, toWords: wordLimit)), firings: firings)
     }

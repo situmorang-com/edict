@@ -25,10 +25,11 @@ public enum MeetingFixtures {
             localeIdentifier: "en-US",
             lines: englishLines,
             cards: englishCards(start: start),
-            summary: englishSummary,
+            summary: englishOverview,
             summaryUpdatedAt: start.addingTimeInterval(760)
         )
         let state = MeetingLiveState(record: record, phase: .recording)
+        state.record.notes = englishNotes(stage: .live, updatedAt: start.addingTimeInterval(760))
         state.volatile = [
             .me: "I'll put it in the",
             .others: "Same time works, and could you also bring the",
@@ -63,6 +64,7 @@ public enum MeetingFixtures {
         state.record.cards = []
         state.record.summary = ""
         state.record.summaryUpdatedAt = nil
+        state.record.notes = nil
         state.notesStatus = .unavailable("Apple Intelligence is turned off in System Settings, so pointers and the summary cannot be written.")
         return state
     }
@@ -87,6 +89,7 @@ public enum MeetingFixtures {
         let state = liveEnglish(now: now)
         state.record.endedAt = now.addingTimeInterval(-20)
         state.record.summaryUpdatedAt = now.addingTimeInterval(-15)
+        state.record.notes = englishNotes(stage: .closed, updatedAt: now.addingTimeInterval(-15))
         state.phase = .finished
         state.volatile = [:]
         state.trackLive = [:]
@@ -113,6 +116,7 @@ public enum MeetingFixtures {
         state.record.speakerNames = ["A": "Budi Santoso"]
         state.record.audioFiles = [.me: "me.m4a", .others: "others.m4a"]
         state.record.accuratePass = .done(file: "accurate-transcript.md")
+        state.record.notes?.stage = .accurate
         return state
     }
 
@@ -134,6 +138,23 @@ public enum MeetingFixtures {
             summaryUpdatedAt: start.addingTimeInterval(540)
         )
         let state = MeetingLiveState(record: record, phase: .recording)
+        state.record.notes = MeetingNotes(
+            overview: record.summary,
+            topics: [
+                MeetingTopic(title: "Hasil uji coba Jakarta", from: 0, to: 160, points: [
+                    "Uji coba di dua cabang Jakarta sudah berjalan dan keluhan turun sekitar sepertiga.",
+                    "Masalah firmware pemindai di cabang kedua sudah diperbaiki.",
+                ]),
+                MeetingTopic(title: "Jadwal Surabaya dan lisensi", from: 160, to: 590, points: [
+                    "Gelombang Surabaya diundur ke 12 Januari karena pembekuan akhir tahun di Northwind.",
+                    "Lisensi tambahan belum termasuk dalam penawaran awal.",
+                ]),
+            ],
+            decisions: MeetingOutline.decisions(indonesianCards),
+            followUps: MeetingOutline.followUps(indonesianCards),
+            stage: .live,
+            updatedAt: start.addingTimeInterval(540)
+        )
         state.volatile = [.others: "Kalau begitu nanti saya kabari lagi"]
         state.trackLive = [.me: true, .others: true]
         state.notesStatus = .writing
@@ -335,15 +356,43 @@ public enum MeetingFixtures {
         ]
     }
 
-    static let englishSummary =
-        "Contoso's pilot is live at both Jakarta branches, with support tickets down about a third in the "
-        + "first week and the one scanner fault already patched. The Surabaya wave moves from December to "
-        + "12 January because of Northwind's year-end freeze, and Budi Santoso will confirm the hardware can "
-        + "stay in Northwind's warehouse until then. The twenty extra licences are not in the original quote, "
-        + "so a revised quote goes to the steering committee by Thursday. For the data migration, Contoso "
-        + "proposes moving the last three years and archiving the rest, pending Legal's sign-off, with a trial "
-        + "run on the anonymised copy only. Contoso will draft the go-live announcement and Northwind will "
-        + "send it to store managers from its head office."
+    static let englishOverview =
+        "Contoso and Northwind went through the rollout after the Jakarta pilot. The Surabaya wave moves to "
+        + "12 January, the twenty extra licences go to the steering committee as a change request, and the "
+        + "data migration starts with a trial on the anonymised copy once Legal has signed off the archiving."
+
+    /// The notes the five cards build up to: four topics, the last still open while the meeting runs.
+    static func englishNotes(stage: MeetingNotes.Stage, updatedAt: Date) -> MeetingNotes {
+        func at(_ m: Int, _ s: Int) -> TimeInterval { TimeInterval(m * 60 + s) }
+        let cards = englishCards(start: updatedAt)
+        return MeetingNotes(
+            overview: englishOverview,
+            topics: [
+                MeetingTopic(title: "Jakarta pilot results", from: at(0, 0), to: at(2, 20), points: [
+                    "The pilot is live at both Jakarta branches and support tickets fell by about a third in the first week.",
+                    "The scanner firmware fault at the second branch was patched on Tuesday.",
+                    "Northwind needs the training material in Indonesian before the next wave.",
+                ]),
+                MeetingTopic(title: "Surabaya wave date", from: at(2, 20), to: at(4, 58), points: [
+                    "Northwind's year-end freeze rules out 14 December for the five Surabaya stores.",
+                    "The wave moves to 12 January, with the hardware held in Northwind's warehouse until then.",
+                ]),
+                MeetingTopic(title: "Extra licences", from: at(4, 58), to: at(6, 40), points: [
+                    "The twenty extra licences are not in the original quote and are a change request.",
+                    "A revised quote goes to the steering committee.",
+                ]),
+                MeetingTopic(title: "Data migration and go-live", from: at(6, 40), to: at(12, 30), points: [
+                    "Contoso recommends migrating the last three years of customer records and archiving the rest.",
+                    "The trial migration runs on the anonymised copy only.",
+                    "Northwind sends the go-live announcement to store managers from its head office.",
+                ]),
+            ],
+            decisions: MeetingOutline.decisions(cards),
+            followUps: MeetingOutline.followUps(cards),
+            stage: stage,
+            updatedAt: updatedAt
+        )
+    }
 
     static let indonesianLines: [MeetingLine] = [
         line(.others, 0, 5, "Selamat pagi semua, saya Budi Santoso dari Northwind."),

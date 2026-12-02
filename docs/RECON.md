@@ -1293,8 +1293,9 @@ Engine traps found while writing these tests:
 ## Meeting recording (2026-11-30)
 
 Built for recording online calls: the user's microphone and the call app's sound as two tracks,
-each transcribed live, with pointers and a running summary written on-device. Everything below
-was measured with synthetic speech or by reading system state; **no real call has been recorded.**
+each transcribed live, with pointers and a running summary written on-device. Everything in this
+section was measured with synthetic speech or by reading system state. Real calls came later: see
+"Echo — the microphone hearing the call" and "Meeting notes by topic".
 
 ### Who is using audio, per process
 
@@ -1343,6 +1344,10 @@ copied the opening greetings and never reached the decision; and "past tense" in
 instruction turned to-dos into finished events ("The revised quote was sent"), so it was removed.
 Still weak: a name said in the meeting is sometimes avoided ("a specific person"), summaries can
 repeat a figure, an action is sometimes dropped.
+
+Superseded on 2026-12-02 by "Meeting notes by topic": the rolling summary and its update call are
+gone, and so is the "already noted" list in the card prompt, which that section measured as the
+cause of empty cards. The schema-order and past-tense findings still hold.
 
 ### Not verified
 
@@ -1532,3 +1537,119 @@ microphone text on the same test.
   "all system audio" recording.
 - The recording itself is unchanged: `me.m4a` still contains the others, so the after-call Whisper
   pass hears them on both tracks. Apple's echo canceller remains off and unmeasured.
+
+## Meeting notes by topic (2026-12-02)
+
+The first real call, a 117-minute Teams meeting, showed what the notes of 2026-11-30 were worth.
+Counted on a private copy of its `meeting.json` (`EDICT_NOTES_MEETING=<file> swift test --filter
+MeetingOutlineCorpus`, which prints counts only): 56 cards, 36 with notes, holding 53 points,
+22 decisions and 34 to-dos. The "final summary" was the last rolling recap, 99 words. The board
+listed every card's decisions and to-dos end to end, so most of the column was the rules of the
+programme being explained, each written as something to do, and nothing said what the meeting had
+been about.
+
+### What other note takers put in their notes
+
+Read on their own pages, 2026-12-02. All of them lead with a short overview, give the body **by
+topic** under headings with a few points each, and keep next steps apart, short and with a name:
+
+- Zoom AI Companion: a quick recap, a summary by topic, next steps.
+  <https://library.zoom.com/zoom-workplace/artificial-intelligence/artificial-intelligence-bluepaper/ai-companion/ai-companion-features/zoom-meetings>
+- Microsoft Teams recap: AI notes grouped by topic, then follow-up tasks.
+  <https://support.microsoft.com/en-US/Microsoft-365-Copilot/how-video-recap-in-microsoft-365-copilot-works>
+- Fathom: takeaways, topics, next steps. <https://www.fathom.ai/vs/otter>,
+  <https://zapier.com/blog/fathom-vs-fireflies.md>
+- Fireflies: an overview, chapters with times, action items tied to the person who took them on.
+  <https://fireflies.ai/blog/ai-action-items>
+- Granola: sections from a template, a sentence of context first, action items last, each traceable
+  to where it was said. <https://www.granola.ai/blog/meeting-note-templates-by-type>,
+  <https://docs.granola.ai/help-center/taking-notes/customise-notes-with-templates>,
+  <https://www.granola.ai/blog/meeting-action-items-ai-extraction>
+
+### What was built, and what each step measured
+
+Three steps. A **card** reads a stretch of transcript. A **topic** reads the cards of one subject
+and gives a title and at most five points. The **overview** reads the topics and gives two or three
+sentences. While the meeting runs, each new card joins the open topic or opens a new one, the topic
+is rewritten from all its cards and the overview from the topics. At Stop the topics are cut again
+over the whole meeting; after the Whisper pass the transcript is re-read in 400-word stretches and
+the notes are written once more. All on-device, greedy, a fresh session per call; M5 Pro, macOS 27.3,
+`EDICT_MODEL_TESTS=1`.
+
+**Where a topic ends is decided in code** (`MeetingOutline`), by how many telling words two
+neighbouring stretches share. On the real call the likeness of neighbours was min 0.00, quartiles
+0.20 / 0.29 / 0.35, max 0.48, at a median 649 words a card. A fixed threshold of 0.12, chosen on the
+synthetic fixture, never fired there. The rule is now relative: a card opens a topic when it is less
+than 0.7 of the meeting's own median like the card before it (never before 2 cards, always by 6).
+That gave 8 topics of 6, 5, 6, 6, 2, 6, 3 and 2 cards on the live record; the closing cut, which
+chooses every boundary at once for one topic per 12 minutes and at most 8, gave 3, 8, 6, 4, 4, 7, 2
+and 2. Nobody has compared either with where a person would put the headings.
+
+**Repeats** (`MeetingOutline.same`, 0.75 of the shorter item's telling words) merged the live
+record's 22 decisions to 20 and its 34 to-dos to 29. Repetition was not the problem; what counted as
+a to-do was.
+
+**A task is listed only where the sentence takes it on; a decision only where one agrees to it**
+(`MeetingNotesCheck.taken`, `isAgreed`). The model is asked for both lists, and every item is then
+checked against the sentences it came from: "I'll", "can you", a named person "will", "action item",
+or a weaker "we'll / please / send us" that also carries a time ("by Friday", "this week", "besok").
+What fails is moved to the points. Measured on a synthetic 48-minute briefing built to be the hard
+case (`MeetingBriefingFixture`: nearly everything said is a rule, three things are real tasks):
+without the check 12 "decisions" and 8 "tasks", 6 of them rules; with it 0 decisions and 3 tasks on
+one run, 2 on the next, where the model had not noted the third at all.
+
+Three things were tried on the model first and removed:
+
+- **Asking it which candidates are real tasks, by number.** On the briefing it kept 1 of the 3 real
+  ones and 2 rules. A ~3B model does not make this judgement; a cue in the sentence does.
+- **A free-text overview.** It came back as a document with its own headings ("Meeting Notes – …",
+  "Action Items"). The overview is now `@Generable` sentences, at most three.
+- **The "already noted, do not repeat" list in the card prompt.** With it the model copied the list
+  back, the check dropped the copies, and the card ended empty. On the real call's after-call
+  transcript (195 turns, 15,668 words, one turn of 1,266; 47 stretches): with the list, 32 of 47
+  stretches gave notes, 79 points, 241 repeats dropped. Without it, 47 of 47, 223 points, 6 repeats
+  dropped. Repeats are now caught afterwards, in code.
+
+The same transcript end to end, three states of the task rule (one run each):
+
+| | points | decided | after the meeting | cards | topics + overview |
+|---|---|---|---|---|---|
+| "already noted" list, no cue rule | 79 | 0 | 6 | 192 s | 23 s |
+| no list, one broad cue | 223 | 9 | 39 | 181 s | 28 s |
+| no list, strong cues and weak cue + time | 231 | 3 | 18 (13 own, 5 named) | 224 s | 25 s |
+| the same, owner kept only from the sentence that took the task on | 232 | 3 | 17 (2 with an owner) | 249 s | 25 s |
+
+The last row is the code as committed; a Whisper pass for another meeting was running on the Mac
+for part of it, so its times are the least clean of the four. In that run every one of the 47
+stretches gave notes, the checks moved 75 would-be tasks and 68 would-be decisions to the points,
+dropped 13 owners and 6 repeats, and wrote 8 topics of 4–5 points with titles of 4–5 words and an
+overview of 72 words. 0 of 68 written items carried a figure the transcript does not hold (0 of 70
+in the row above, 0 of 48 in the first).
+
+Timings on the briefing (8 cards): a card 2.6–3.3 s, a topic 1.5–2.2 s, an overview about 1.5 s;
+the whole build-up 43–49 s, the slowest single step (card, topic and overview together) 7.6–9.3 s
+against a two-minute cadence; the closing pass 1.5–1.9 s.
+
+Traps: a static `Regex` is not `Sendable`, so the cues are `NSRegularExpression`. A long after-call
+turn has to be cut at sentence ends before it is cut into stretches — one 1,266-word turn is three
+stretches by itself. Indonesian word forms ("kirim" and "dikirim", "kontrak" and "kontraknya") need
+the fuzzy match in `MeetingOutline.sameWord`, or a task never finds the sentence it came from; a
+form that changes the root's first letter ("mengirim") still does not match. The sentence *before* a
+task must not lend it an "I will": only the sentence itself and a short reply after it count.
+
+### Not verified
+
+- **Nobody has read the notes written for the real call.** Everything about it above is a count.
+  Whether the topics are the important ones, and whether the titles say so, is the user's to judge.
+- Topic boundaries against a person's judgement, on any meeting.
+- A real task said impersonally ("Then send us a revised quote", no time) is demoted to a point. So
+  the "after the meeting" list errs towards missing a task rather than inventing one.
+- Tasks the user took on are not marked as the user's own.
+- The model still writes around names at times ("a specific person"), and the closed overview once
+  presented a rule as a task; the overview is checked for figures, not for that.
+- The live build-up, the closing pass at Stop, the rewrite after the Whisper pass and the "Rewrite
+  notes" key in the running app. The board was rendered from fixtures, not seen on a call.
+- Languages other than English and Indonesian: the cues and the filler-word list cover those two.
+- A meeting with no after-call transcript and an echo-doubled live one (the real call's live record
+  held 2,715 lines and 34,115 words against 15,668 after the call): notes written from it at Stop
+  read every sentence twice.

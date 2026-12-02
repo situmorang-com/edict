@@ -159,37 +159,152 @@ struct MeetingNotesModelTests {
         }
     }
 
-    @Test("A running summary over two cards, in English", .timeLimit(.minutes(2)))
-    func englishSummary() async throws {
+    // MARK: - Topics, the overview and the closing pass
+
+    private static func describe(_ notes: MeetingNotes) -> String {
+        var out = ["  overview: \(notes.overview)"]
+        for topic in notes.topics {
+            out.append("  topic [\(MeetingClock.string(topic.from))–\(MeetingClock.string(topic.to))] \(topic.title.isEmpty ? "(no title)" : topic.title)")
+            out += topic.points.map { "    - \($0)" }
+        }
+        out += notes.decisions.map { "  decided: \($0)" }
+        out += notes.followUps.map { "  after: \($0.text)" + ($0.owner.map { " [\($0)]" } ?? "") }
+        return out.joined(separator: "\n")
+    }
+
+    /// One card per stretch of the briefing, as the meeting would have produced them.
+    private static func briefingCards(_ writer: MeetingNotesWriter) async throws -> [MeetingCard] {
+        var cards: [MeetingCard] = []
+        for stretch in MeetingBriefingFixture.stretches {
+            cards.append(try await writer.card(for: stretch, earlier: cards, title: "", localeIdentifier: "en-US"))
+        }
+        return cards
+    }
+
+    private static func expectNoInventedFigures(_ notes: MeetingNotes, source: [MeetingLine]) {
+        let supported = MeetingNotesCheck.supportedNumbers(in: source.map(\.text).joined(separator: "\n"))
+        for item in notes.topics.flatMap(\.points) + notes.topics.map(\.title) + [notes.overview] + notes.decisions + notes.followUps.map(\.text) {
+            #expect(MeetingNotesCheck.unsupportedNumber(in: item, supported: supported) == nil, "\(item)")
+        }
+    }
+
+    @Test("A topic from two cards has a title and a few points, in English", .timeLimit(.minutes(2)))
+    func englishTopic() async throws {
         let writer = MeetingNotesWriter()
         try await Self.requireReady(writer, "en-US")
         let card1 = try await writer.card(for: MeetingNotesFixtures.english, earlier: [], title: "Northwind renewal", localeIdentifier: "en-US")
-        let summary1 = try await writer.updatedSummary(previous: "", adding: card1, localeIdentifier: "en-US")
-        print("[meeting-notes] en summary 1: \(Self.describe(await writer.lastReport))\n  \(summary1)")
-
         let card2 = try await writer.card(for: MeetingNotesFixtures.englishLater, earlier: [card1], title: "Northwind renewal", localeIdentifier: "en-US")
-        print("[meeting-notes] en card 2: \(Self.describe(await writer.lastReport))\n\(Self.describe(card2))")
-        let summary2 = try await writer.updatedSummary(previous: summary1, adding: card2, localeIdentifier: "en-US")
-        print("[meeting-notes] en summary 2: \(Self.describe(await writer.lastReport))\n  \(summary2)")
+        let topic = try #require(try await writer.topic(from: [card1, card2], title: "Northwind renewal", localeIdentifier: "en-US"))
+        print("[meeting-notes] en topic: \(Self.describe(await writer.lastReport))\n  title: \(topic.title)\n" + topic.points.map { "  - \($0)" }.joined(separator: "\n"))
 
-        for summary in [summary1, summary2] {
-            let words = CleanUpCheck.words(in: summary).count
-            #expect(words > 0 && words <= MeetingNotesWriter.summaryWordLimit)
-            #expect(!summary.contains("\n"))
-            #expect(!summary.hasPrefix("-"))
-        }
-        if !card2.isEmpty { #expect(summary2 != summary1) }
+        #expect(!topic.points.isEmpty && topic.points.count <= MeetingNotesWriter.topicPoints)
+        #expect(topic.title.split(separator: " ").count <= MeetingNotesCheck.titleWords)
+        #expect(topic.from == card1.from)
+        #expect(topic.to == card2.to)
+        let lines = MeetingNotesFixtures.english + MeetingNotesFixtures.englishLater
+        let supported = MeetingNotesCheck.supportedNumbers(in: lines.map(\.text).joined(separator: "\n"))
+        for point in topic.points { #expect(MeetingNotesCheck.unsupportedNumber(in: point, supported: supported) == nil, "\(point)") }
     }
 
-    @Test("A running summary in Indonesian stays Indonesian", .timeLimit(.minutes(2)))
-    func indonesianSummary() async throws {
+    @Test("A topic and an overview in Indonesian stay Indonesian", .timeLimit(.minutes(2)))
+    func indonesianTopic() async throws {
         let writer = MeetingNotesWriter()
         try await Self.requireReady(writer, "id-ID")
+        let source = MeetingNotesFixtures.indonesian.map(\.text).joined(separator: " ")
         let card = try await writer.card(for: MeetingNotesFixtures.indonesian, earlier: [], title: "Anggaran Contoso", localeIdentifier: "id-ID")
-        let summary = try await writer.updatedSummary(previous: "", adding: card, localeIdentifier: "id-ID")
-        print("[meeting-notes] id summary: \(Self.describe(await writer.lastReport))\n  \(summary)")
-        #expect(!TextRefiner.languageDrifted(from: MeetingNotesFixtures.indonesian.map(\.text).joined(separator: " "), to: summary))
-        #expect(CleanUpCheck.words(in: summary).count <= MeetingNotesWriter.summaryWordLimit)
+        let topic = try #require(try await writer.topic(from: [card], title: "Anggaran Contoso", localeIdentifier: "id-ID"))
+        print("[meeting-notes] id topic: \(Self.describe(await writer.lastReport))\n  title: \(topic.title)\n" + topic.points.map { "  - \($0)" }.joined(separator: "\n"))
+        #expect(!TextRefiner.languageDrifted(from: source, to: topic.points.joined(separator: ". ")))
+
+        let overview = try await writer.overview(
+            title: "Anggaran Contoso", topics: [topic], decisions: card.decisions, followUps: card.actions,
+            localeIdentifier: "id-ID", finished: false
+        )
+        print("[meeting-notes] id overview: \(Self.describe(await writer.lastReport))\n  \(overview)")
+        #expect(!TextRefiner.languageDrifted(from: source, to: overview))
+        #expect(CleanUpCheck.words(in: overview).count <= MeetingNotesWriter.overviewWordLimit)
+        #expect(!overview.contains("\n"))
+    }
+
+    @Test("The briefing built up card by card, then closed", .timeLimit(.minutes(6)))
+    func briefing() async throws {
+        let writer = MeetingNotesWriter()
+        try await Self.requireReady(writer, "en-US")
+        let lines = MeetingBriefingFixture.lines
+        let started = Date()
+
+        // While it runs: each card joins the open topic or opens the next, as the controller does.
+        var cards: [MeetingCard] = []
+        var notes = MeetingNotes(stage: .live)
+        var slowest = 0.0
+        for stretch in MeetingBriefingFixture.stretches {
+            let step = Date()
+            let card = try await writer.card(for: stretch, earlier: cards, title: "", localeIdentifier: "en-US")
+            cards.append(card)
+            guard !card.isEmpty else { continue }
+            let withNotes = cards.filter { !$0.isEmpty }
+            var open = notes.topics.last
+            if !MeetingOutline.joinsOpenTopic(withNotes, lines: lines, open: open) { open = nil }
+            let openCards = open.map { topic in withNotes.filter { $0.from >= topic.from - 0.001 && $0.id != card.id } } ?? []
+            let topic = try #require(try await writer.topic(from: openCards + [card], id: open?.id ?? UUID(), title: "", localeIdentifier: "en-US"))
+            if open == nil { notes.topics.append(topic) } else { notes.topics[notes.topics.count - 1] = topic }
+            notes.decisions = MeetingOutline.decisions(cards)
+            notes.followUps = MeetingOutline.followUps(cards)
+            if let overview = try? await writer.overview(
+                title: "", topics: notes.topics, decisions: notes.decisions, followUps: notes.followUps,
+                localeIdentifier: "en-US", finished: false
+            ) { notes.overview = overview }
+            slowest = max(slowest, Date().timeIntervalSince(step))
+        }
+        let live = Date().timeIntervalSince(started)
+        print("[meeting-notes] briefing, built up: \(cards.count) cards, \(cards.filter { !$0.isEmpty }.count) with notes, "
+            + "\(String(format: "%.1f", live)) s in all, slowest step \(String(format: "%.1f", slowest)) s\n\(Self.describe(notes))")
+        #expect(notes.topics.count == MeetingBriefingFixture.subjects.count, "a topic for each subject")
+        Self.expectNoInventedFigures(notes, source: lines)
+
+        // At the end.
+        let closing = Date()
+        let closed = try await writer.notes(
+            cards: cards, lines: lines, title: "", localeIdentifier: "en-US", duration: MeetingBriefingFixture.duration,
+            stage: .closed, reusing: notes.topics, previousOverview: notes.overview
+        )
+        print("[meeting-notes] briefing, closed in \(String(format: "%.1f", Date().timeIntervalSince(closing))) s: "
+            + "\(notes.decisions.count) → \(closed.decisions.count) decisions, \(notes.followUps.count) → \(closed.followUps.count) tasks\n\(Self.describe(closed))")
+        #expect(closed.stage == .closed)
+        #expect(closed.topics.count == MeetingBriefingFixture.subjects.count)
+        #expect(closed.topics.allSatisfy { !$0.points.isEmpty && $0.points.count <= MeetingNotesWriter.topicPoints })
+        // The briefing has three tasks and no decision. Reported, not required to the item: which
+        // the model notes at all is the measurement; that no rule is among them is the check's job.
+        print("[meeting-notes] briefing: \(closed.followUps.count) tasks (3 were taken on), \(closed.decisions.count) decisions (none was taken)")
+        #expect(closed.followUps.count <= 4)
+        #expect(closed.decisions.count <= 1)
+        #expect(!closed.overview.isEmpty)
+        #expect(CleanUpCheck.words(in: closed.overview).count <= MeetingNotesWriter.overviewWordLimit)
+        Self.expectNoInventedFigures(closed, source: lines)
+    }
+
+    @Test("Notes rebuilt from a transcript after the call", .timeLimit(.minutes(6)))
+    func afterTheCall() async throws {
+        let writer = MeetingNotesWriter()
+        try await Self.requireReady(writer, "en-US")
+        // The after-call transcript is one line per turn; a presenter's turn runs long.
+        let turns = MeetingBriefingFixture.stretches.map { stretch in
+            MeetingLine(speaker: .others, start: stretch[0].start, end: stretch[stretch.count - 1].end + 300,
+                        text: stretch.map(\.text).joined(separator: " "), voice: "A")
+        }
+        let started = Date()
+        let cards = try await writer.cards(for: turns, title: "", localeIdentifier: "en-US")
+        let carded = Date().timeIntervalSince(started)
+        let notes = try await writer.notes(
+            cards: cards, lines: MeetingOutline.split(turns), title: "", localeIdentifier: "en-US",
+            duration: MeetingBriefingFixture.duration, stage: .accurate
+        )
+        print("[meeting-notes] after the call: \(cards.count) cards in \(String(format: "%.1f", carded)) s, "
+            + "notes in \(String(format: "%.1f", Date().timeIntervalSince(started) - carded)) s\n\(Self.describe(notes))")
+        #expect(!cards.isEmpty)
+        #expect(notes.stage == .accurate)
+        #expect(!notes.topics.isEmpty)
+        Self.expectNoInventedFigures(notes, source: turns)
     }
 
     @Test("Cancelling a card releases the caller promptly")
@@ -207,3 +322,77 @@ struct MeetingNotesModelTests {
         #expect(released < 2)
     }
 }
+
+/// The whole notes pass over a real meeting, in numbers only.
+///
+///     EDICT_MODEL_TESTS=1 EDICT_NOTES_MEETING=<meeting.json> swift test --filter MeetingNotesCorpus
+///
+/// Writes the notes the way the app would after the call — cards over the after-call transcript
+/// when the record has one, else its own cards — and prints how long it took and how much came out.
+/// Never prints a word of the meeting, and saves nothing.
+@Suite(
+    "Meeting notes — a real meeting",
+    .enabled(if: ProcessInfo.processInfo.environment["EDICT_MODEL_TESTS"] == "1"
+        && ProcessInfo.processInfo.environment["EDICT_NOTES_MEETING"] != nil),
+    .serialized
+)
+struct MeetingNotesCorpusTests {
+
+    @Test("Counts and durations", .timeLimit(.minutes(20)))
+    func corpus() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["EDICT_NOTES_MEETING"])
+        let record = try MeetingStore.makeDecoder().decode(MeetingRecord.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let writer = MeetingNotesWriter()
+        let locale = record.localeIdentifier
+        let duration = record.duration ?? (record.lines.map(\.end).max() ?? 0)
+
+        var cards = record.cards
+        var lines = record.lines
+        var stage = MeetingNotes.Stage.closed
+        let started = Date()
+        if let accurate = record.accurateLines, !accurate.isEmpty {
+            lines = MeetingOutline.split(accurate)
+            // The writer's own loop, opened up so each card's report can be counted.
+            cards = []
+            var why: [String: Int] = [:]
+            var emptyWords: [Int] = []
+            for stretch in MeetingOutline.stretches(lines) {
+                do {
+                    let card = try await writer.card(for: stretch, earlier: cards, title: "", localeIdentifier: locale)
+                    cards.append(card)
+                    let report = await writer.lastReport
+                    for (firing, count) in report?.firings ?? [:] { why[(card.isEmpty ? "empty." : "kept.") + firing.rawValue, default: 0] += count }
+                    if card.isEmpty { emptyWords.append(stretch.reduce(0) { $0 + $1.wordCount }) }
+                } catch let failure as MeetingNotesFailure {
+                    why["failed." + failure.kind, default: 0] += 1
+                }
+            }
+            print("NOTES checks fired, by whether the card ended empty: \(why.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            print("NOTES words in the stretches that gave an empty card: \(emptyWords.sorted())")
+            // The cards, for counting offline afterwards. A private file: it holds the meeting's notes.
+            if let dump = ProcessInfo.processInfo.environment["EDICT_NOTES_DUMP"] {
+                try JSONEncoder().encode(cards).write(to: URL(fileURLWithPath: dump), options: .atomic)
+            }
+            stage = .accurate
+        }
+        let carded = Date().timeIntervalSince(started)
+        let notes = try await writer.notes(cards: cards, lines: lines, title: "", localeIdentifier: locale, duration: duration, stage: stage)
+        let total = Date().timeIntervalSince(started)
+
+        let withNotes = cards.filter { !$0.isEmpty }
+        print("NOTES \(Int(duration / 60)) min, stage \(stage.rawValue): \(cards.count) cards (\(withNotes.count) with notes) in \(String(format: "%.0f", carded)) s, "
+            + "notes in \(String(format: "%.0f", total - carded)) s")
+        print("NOTES cards hold \(withNotes.flatMap(\.points).count) points, \(withNotes.flatMap(\.decisions).count) decisions, \(withNotes.flatMap(\.actions).count) tasks "
+            + "(\(withNotes.flatMap(\.actions).filter { $0.owner != nil }.count) with an owner)")
+        print("NOTES topics \(notes.topics.count): points in each \(notes.topics.map(\.points.count)), words in each title \(notes.topics.map { $0.title.split(separator: " ").count }), "
+            + "minutes each \(notes.topics.map { Int(($0.to - $0.from) / 60) })")
+        print("NOTES decided \(notes.decisions.count), after the meeting \(notes.followUps.count), overview \(CleanUpCheck.words(in: notes.overview).count) words")
+        #expect(!notes.topics.isEmpty)
+        #expect(notes.topics.count <= MeetingOutline.maxTopics)
+        #expect(notes.topics.allSatisfy { !$0.points.isEmpty && $0.points.count <= MeetingNotesWriter.topicPoints })
+        let supported = MeetingNotesCheck.supportedNumbers(in: lines.map(\.text).joined(separator: "\n"))
+        let written = notes.topics.flatMap(\.points) + notes.topics.map(\.title) + [notes.overview] + notes.decisions + notes.followUps.map(\.text)
+        print("NOTES items with a figure the transcript does not hold: \(written.filter { MeetingNotesCheck.unsupportedNumber(in: $0, supported: supported) != nil }.count) of \(written.count)")
+    }
+}
+

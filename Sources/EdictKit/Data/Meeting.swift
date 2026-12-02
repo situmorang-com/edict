@@ -170,6 +170,71 @@ public struct MeetingCard: Codable, Sendable, Hashable, Identifiable {
     public var isEmpty: Bool { points.isEmpty && decisions.isEmpty && actions.isEmpty }
 }
 
+/// One subject the meeting dealt with, and what mattered in it.
+public struct MeetingTopic: Codable, Sendable, Hashable, Identifiable {
+    public var id: UUID
+    /// A few words naming the subject. Empty when the model gave none that could be used; the
+    /// stretch's times stand in for it.
+    public var title: String
+    /// The stretch it covers, in seconds from the start.
+    public var from: TimeInterval
+    public var to: TimeInterval
+    /// What mattered in it, most important first.
+    public var points: [String]
+
+    public init(id: UUID = UUID(), title: String = "", from: TimeInterval, to: TimeInterval, points: [String] = []) {
+        self.id = id
+        self.title = title
+        self.from = from
+        self.to = to
+        self.points = points
+    }
+}
+
+/// The meeting's notes: what it was about, the topics with their main points, what was decided and
+/// what is to be done after it.
+///
+/// Built up while the meeting runs — each new card either extends the topic being discussed or
+/// opens the next — and rewritten once at the end, and once more from the after-call transcript
+/// when there is one. See `MeetingOutline` for the rules and `MeetingNotesWriter` for the writing.
+public struct MeetingNotes: Codable, Sendable, Hashable {
+
+    public enum Stage: String, Codable, Sendable, Hashable {
+        /// Still being built up; the last topic is the one being discussed.
+        case live
+        /// The closing pass has run, on what was heard live.
+        case closed
+        /// Rewritten from the after-call transcript.
+        case accurate
+    }
+
+    /// Two or three sentences: what the meeting was about and what came of it.
+    public var overview: String
+    public var topics: [MeetingTopic]
+    public var decisions: [String]
+    /// What someone has to do after the meeting.
+    public var followUps: [MeetingAction]
+    public var stage: Stage
+    public var updatedAt: Date
+
+    public init(
+        overview: String = "", topics: [MeetingTopic] = [], decisions: [String] = [],
+        followUps: [MeetingAction] = [], stage: Stage = .live, updatedAt: Date = Date()
+    ) {
+        self.overview = overview
+        self.topics = topics
+        self.decisions = decisions
+        self.followUps = followUps
+        self.stage = stage
+        self.updatedAt = updatedAt
+    }
+
+    public var isEmpty: Bool {
+        overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && topics.isEmpty && decisions.isEmpty && followUps.isEmpty
+    }
+}
+
 /// Where the after-call accurate pass stands.
 public enum MeetingAccuratePass: Codable, Sendable, Hashable {
     /// Not asked for, or the tool is not installed.
@@ -192,9 +257,13 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
     public var localeIdentifier: String
     public var lines: [MeetingLine]
     public var cards: [MeetingCard]
-    /// The running summary: rewritten after each card, final once the meeting ends.
+    /// The notes' overview as one string: what a list row and an old reader show. Kept equal to
+    /// `notes.overview` whenever the notes are written; for a meeting recorded before there were
+    /// notes it is the rolling recap that was all there was.
     public var summary: String
     public var summaryUpdatedAt: Date?
+    /// The topics, decisions and follow-ups. `nil` for a meeting recorded before they were kept.
+    public var notes: MeetingNotes?
     /// Audio track file names inside the meeting folder, by speaker.
     public var audioFiles: [MeetingSpeaker: String]
     public var accuratePass: MeetingAccuratePass
@@ -226,6 +295,20 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
         self.summaryUpdatedAt = summaryUpdatedAt
         self.audioFiles = audioFiles
         self.accuratePass = accuratePass
+    }
+
+    /// The notes a reader is shown. For a meeting recorded before notes were kept these are what
+    /// it has: its rolling recap as the overview, no topics, and its cards' decisions and tasks
+    /// with the repeats merged.
+    public var shownNotes: MeetingNotes {
+        if let notes, !notes.isEmpty { return notes }
+        return MeetingNotes(
+            overview: summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            decisions: MeetingOutline.decisions(cards),
+            followUps: MeetingOutline.followUps(cards),
+            stage: endedAt == nil ? .live : .closed,
+            updatedAt: summaryUpdatedAt ?? startedAt
+        )
     }
 
     public var duration: TimeInterval? { endedAt.map { $0.timeIntervalSince(startedAt) } }
@@ -262,6 +345,8 @@ public final class MeetingLiveState {
         /// Waiting for enough new talk; the date the next card is due at the earliest.
         case waiting(nextAt: Date?)
         case writing
+        /// The closing pass is running: step `done` of `of`.
+        case finalising(done: Int, of: Int)
         /// The last attempt failed; the sentence says why. The next attempt is automatic.
         case failed(String)
         /// The on-device model is not available on this Mac; the sentence says why.
@@ -317,6 +402,8 @@ public struct MeetingBoardActions {
     public var setVoiceMine: @MainActor (String, Bool) -> Void
     /// Play this line from the recording, or stop it if it is the one playing.
     public var playLine: @MainActor (MeetingLine) -> Void
+    /// Write a finished meeting's notes again, from the best transcript there is.
+    public var rewriteNotes: @MainActor () -> Void
 
     public init(
         stop: @escaping @MainActor () -> Void = {},
@@ -329,8 +416,10 @@ public struct MeetingBoardActions {
         recordMeAnyway: @escaping @MainActor () -> Void = {},
         renameVoice: @escaping @MainActor (String, String) -> Void = { _, _ in },
         setVoiceMine: @escaping @MainActor (String, Bool) -> Void = { _, _ in },
-        playLine: @escaping @MainActor (MeetingLine) -> Void = { _ in }
+        playLine: @escaping @MainActor (MeetingLine) -> Void = { _ in },
+        rewriteNotes: @escaping @MainActor () -> Void = {}
     ) {
+        self.rewriteNotes = rewriteNotes
         self.renameVoice = renameVoice
         self.setVoiceMine = setVoiceMine
         self.playLine = playLine

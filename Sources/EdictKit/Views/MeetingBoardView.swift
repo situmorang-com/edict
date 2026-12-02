@@ -338,16 +338,20 @@ public struct MeetingBoardView: View {
                 }
                 .disabled(state.phase == .finishing)
                 .accessibilityLabel("Stop recording")
-                .help("Stops recording, writes the last pointers and the final summary, and saves.")
+                .help("Stops recording, writes the last pointers and the final notes, and saves.")
 
             case .finished, .failed:
                 ReportingButton("Download Markdown", template: "Download Markdown") {
                     actions.saveMarkdown()
                 }
-                .help("Saves the title, summary, pointers and transcript as a Markdown file, named by date and title, in Downloads.")
+                .help("Saves the title, notes, pointers and transcript as a Markdown file, named by date and title, in Downloads.")
 
                 TapeButton("Show in Finder", action: actions.revealFolder)
                     .help("Shows the meeting's folder: its audio tracks and meeting.json.")
+
+                TapeButton("Rewrite notes", action: actions.rewriteNotes)
+                    .disabled(!canRewriteNotes)
+                    .help("Writes the notes again from the best transcript there is: an overview, the topics with their main points, what was decided, and what is to do after the meeting.")
 
                 readOutKey
             }
@@ -357,8 +361,16 @@ public struct MeetingBoardView: View {
 
     private var readOutKey: some View {
         TapeButton("Read out", isLatched: readingOut) { readingOut.toggle() }
-            .accessibilityLabel("Read out the summary")
-            .help("Shows the summary large, to read to the attendees. Esc leaves.")
+            .accessibilityLabel("Read out the notes")
+            .help("Shows the notes large, to read to the attendees. Esc leaves.")
+    }
+
+    private var canRewriteNotes: Bool {
+        guard state.phase == .finished, !state.record.cards.isEmpty || state.record.accurateLines != nil else { return false }
+        switch state.notesStatus {
+        case .finalising, .unavailable: return false
+        default: return true
+        }
     }
 
     private var canWriteNotesNow: Bool {
@@ -425,35 +437,17 @@ extension MeetingSpeaker {
 /// the tests can reach it.
 enum MeetingDigest {
 
-    /// Every decision across the cards, oldest first, each exact text once.
-    static func decisions(_ cards: [MeetingCard]) -> [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for card in cards.sorted(by: { $0.from < $1.from }) {
-            for decision in card.decisions where seen.insert(decision).inserted {
-                out.append(decision)
-            }
+    /// The small line over the notes: how fresh they are while the meeting runs, and what they
+    /// were written from once it is over.
+    static func notesCaption(_ record: MeetingRecord, finished: Bool, now: Date) -> String? {
+        guard finished else { return updatedAgo(record.notes?.updatedAt ?? record.summaryUpdatedAt, now: now) }
+        switch record.notes?.stage {
+        case .accurate: return "Final notes · from the after-call transcript"
+        case .closed: return "Final notes"
+        case .live: return "Notes as the meeting ended"
+        // Recorded before notes were kept: all there is is the recap.
+        case nil: return record.summaryUpdatedAt == nil ? nil : "Summary as recorded"
         }
-        return out
-    }
-
-    /// Every to-do across the cards, oldest first, each exact text once. When a later card repeats
-    /// a to-do and names its owner where the first did not, the owner is kept: the second mention is
-    /// the one that answered "who".
-    static func actions(_ cards: [MeetingCard]) -> [MeetingAction] {
-        var index: [String: Int] = [:]
-        var out: [MeetingAction] = []
-        for card in cards.sorted(by: { $0.from < $1.from }) {
-            for action in card.actions {
-                if let at = index[action.text] {
-                    if out[at].owner == nil, let owner = action.owner { out[at].owner = owner }
-                } else {
-                    index[action.text] = out.count
-                    out.append(action)
-                }
-            }
-        }
-        return out
     }
 
     /// The summary's first sentence, for a list row. Falls back to the whole (trimmed) text when
@@ -1151,8 +1145,11 @@ private struct PointersColumn: View {
             return ("Next notes at \(MeetingDigest.clock(at))", .dim, nil, false)
         case .writing:
             return ("Writing pointers…", .lit, nil, false)
+        case .finalising(let done, let of):
+            return (of > 0 ? "Writing notes \(min(done + 1, of))/\(of)" : "Writing notes…", .lit, nil, false)
         case .failed(let sentence):
-            return ("Notes failed", .fault, sentence + " The next try is automatic.", true)
+            // A finished meeting is not tried again by itself; REWRITE NOTES is the next try.
+            return ("Notes failed", .fault, state.phase == .finished ? sentence : sentence + " The next try is automatic.", true)
         case .unavailable(let sentence):
             return ("Notes unavailable", .hollow, sentence, false)
         }
@@ -1234,6 +1231,8 @@ private struct MeetingBullets: View {
 
 // MARK: - Column 3: so far
 
+/// The notes as they stand: the overview, the topics with their points, what was decided and what
+/// is to do after the meeting. Built up while the meeting runs and rewritten once at its end.
 private struct SoFarColumn: View {
 
     let state: MeetingLiveState
@@ -1241,18 +1240,18 @@ private struct SoFarColumn: View {
     let fixedNow: Date?
 
     var body: some View {
-        PanelSurface("So far", inset: D.space.wellInset) {
+        PanelSurface(state.phase == .finished ? "Notes" : "So far", inset: D.space.wellInset) {
             RecessedWell(fill: .list, inset: 0) {
-                if summary.isEmpty && decisions.isEmpty && actions.isEmpty {
+                if notes.isEmpty {
                     if case .unavailable = state.notesStatus {
                         MeetingEmptyTray(
-                            heading: "No summary",
-                            lines: ["The summary needs the same on-device model as the pointers."]
+                            heading: "No notes",
+                            lines: ["The notes need the same on-device model as the pointers."]
                         )
                     } else {
                         MeetingEmptyTray(
-                            heading: "No summary yet",
-                            lines: ["It is written with the first pointers, then rewritten after each new card."]
+                            heading: "No notes yet",
+                            lines: ["They start with the first pointers and grow topic by topic."]
                         )
                     }
                 } else {
@@ -1266,25 +1265,29 @@ private struct SoFarColumn: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: D.space.md) {
             MeetingTicking(fixedNow: fixedNow, running: state.phase.isLive) { now in
-                if let line = MeetingDigest.updatedAgo(state.record.summaryUpdatedAt, now: now) {
-                    SilkscreenLabel(state.phase == .finished ? "Final summary" : line, weight: .tiny)
+                if let line = MeetingDigest.notesCaption(state.record, finished: state.phase == .finished, now: now) {
+                    SilkscreenLabel(line, weight: .tiny)
                 }
             }
-            if !summary.isEmpty {
-                Text(summary)
+            if !notes.overview.isEmpty {
+                Text(notes.overview)
                     .typeStyle(MeetingBoardMetrics.summaryType)
                     .foregroundStyle(D.color.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            if !decisions.isEmpty {
+            ForEach(Array(notes.topics.enumerated()), id: \.element.id) { offset, topic in
                 SeamDivider(.horizontal)
-                MeetingListSection(heading: "Decided", items: decisions.map { .init(text: $0, owner: nil) })
+                MeetingTopicView(topic: topic, isOpen: notes.stage == .live && state.phase.isLive && offset == notes.topics.count - 1)
             }
-            if !actions.isEmpty {
+            if !notes.decisions.isEmpty {
                 SeamDivider(.horizontal)
-                MeetingListSection(heading: "To do", items: actions)
+                MeetingListSection(heading: "Decided", items: notes.decisions.map { .init(text: $0, owner: nil) })
+            }
+            if !notes.followUps.isEmpty {
+                SeamDivider(.horizontal)
+                MeetingListSection(heading: "After the meeting", items: notes.followUps)
             }
         }
         .padding(.horizontal, D.space.rowInset)
@@ -1292,16 +1295,49 @@ private struct SoFarColumn: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var summary: String { state.record.summary.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var decisions: [String] { MeetingDigest.decisions(state.record.cards) }
-    private var actions: [MeetingAction] { MeetingDigest.actions(state.record.cards) }
+    private var notes: MeetingNotes { state.record.shownNotes }
+}
+
+/// One topic: its title, when it was discussed, and what mattered in it. A topic the model gave no
+/// usable title is headed by its times alone.
+private struct MeetingTopicView: View {
+    let topic: MeetingTopic
+    /// The topic the meeting is on right now.
+    let isOpen: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: D.space.sm) {
+                if topic.title.isEmpty {
+                    times.foregroundStyle(D.color.textPrimary)
+                } else {
+                    Text(topic.title)
+                        .typeStyle(D.type.bodyEmphasis)
+                        .foregroundStyle(D.color.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: D.space.xs)
+                if isOpen { SilkscreenLabel("Now", weight: .tiny) }
+                if !topic.title.isEmpty { times.foregroundStyle(D.color.textSecondary) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            MeetingBullets(items: topic.points.map { .init(text: $0, owner: nil) })
+        }
+    }
+
+    private var times: Text {
+        Text("\(MeetingDigest.clock(topic.from))–\(MeetingDigest.clock(topic.to))")
+            .font(D.type.counterSmall.font)
+    }
 }
 
 // MARK: - Read-out mode
 
-/// The teleprompter. The whole window is one lit display: the summary at 30pt on a ~60-character
-/// measure, then what was decided and what is to be done, with one small line at the top saying the
-/// meeting is still recording and for how long.
+/// The teleprompter. The whole window is one lit display: the overview at 30pt on a ~60-character
+/// measure, then each topic with its points, what was decided and what is to be done, with one
+/// small line at the top saying the meeting is still recording and for how long.
 ///
 /// A `.display` well rather than a `.list` one, deliberately: this is the one place on the board the
 /// text is read *from a distance and aloud*, and display ink on the display fill is the highest
@@ -1339,9 +1375,8 @@ private struct MeetingReadOut: View {
                 MeetingTicking(fixedNow: fixedNow, running: state.phase != .finished) { now in
                     HStack(spacing: D.space.md) {
                         SegmentCounter(.duration(state.elapsed(at: now)), scale: .small)
-                        if let line = MeetingDigest.updatedAgo(state.record.summaryUpdatedAt, now: now) {
-                            SilkscreenLabel(state.phase == .finished ? "Final summary" : "Summary \(line.lowercasedFirst)",
-                                            weight: .tiny)
+                        if let line = MeetingDigest.notesCaption(state.record, finished: state.phase == .finished, now: now) {
+                            SilkscreenLabel(state.phase == .finished ? line : "Notes \(line.lowercasedFirst)", weight: .tiny)
                         }
                     }
                 }
@@ -1356,29 +1391,33 @@ private struct MeetingReadOut: View {
 
     @ViewBuilder
     private var prompter: some View {
-        let summary = state.record.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let decisions = MeetingDigest.decisions(state.record.cards)
-        let actions = MeetingDigest.actions(state.record.cards)
+        let notes = state.record.shownNotes
 
         VStack(alignment: .leading, spacing: D.space.xxl) {
-            if summary.isEmpty {
-                Text("Nothing to read yet. The summary is written with the first pointers, after about two minutes of talk.")
+            if notes.isEmpty {
+                Text("Nothing to read yet. The notes start with the first pointers, after about two minutes of talk.")
                     .typeStyle(MeetingBoardMetrics.readOutListType)
                     .foregroundStyle(D.color.displayInk)
                     .opacity(D.opacity.ghost)
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text(summary)
+            } else if !notes.overview.isEmpty {
+                Text(notes.overview)
                     .typeStyle(MeetingBoardMetrics.readOutType)
                     .foregroundStyle(D.color.displayInk)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            if !decisions.isEmpty {
-                section("Decided", items: decisions.map { .init(text: $0, owner: nil) })
+            ForEach(notes.topics) { topic in
+                section(
+                    topic.title.isEmpty ? "\(MeetingDigest.clock(topic.from))–\(MeetingDigest.clock(topic.to))" : topic.title,
+                    items: topic.points.map { .init(text: $0, owner: nil) }
+                )
             }
-            if !actions.isEmpty {
-                section("To do", items: actions)
+            if !notes.decisions.isEmpty {
+                section("Decided", items: notes.decisions.map { .init(text: $0, owner: nil) })
+            }
+            if !notes.followUps.isEmpty {
+                section("After the meeting", items: notes.followUps)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

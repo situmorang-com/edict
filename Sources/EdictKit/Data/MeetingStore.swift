@@ -280,8 +280,9 @@ public final class MeetingStore {
         return name + ".md"
     }
 
-    /// The meeting as Markdown for DOWNLOAD MARKDOWN: title, date, duration, the summary, the cards
-    /// (points, decisions, actions as tasks), then the transcript as `[mm:ss] You: …`.
+    /// The meeting as Markdown for DOWNLOAD MARKDOWN: title, date, duration, the notes (overview,
+    /// topics, decisions, what is to do as tasks), the pointers they were written from, then the
+    /// transcript as `[mm:ss] You: …`.
     nonisolated public static func markdown(_ record: MeetingRecord) -> String {
         markdown(record, timeZone: .current)
     }
@@ -299,14 +300,34 @@ public final class MeetingStore {
         facts.append(record.app.displayName)
         out += facts.joined(separator: " · ") + "\n"
 
-        let summary = record.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !summary.isEmpty {
-            out += "\n## Summary\n\n\(summary)\n"
+        // The notes first, in the order a reader wants them: what it was about, the topics, what
+        // was decided, what is to do. The pointers follow as the record they were written from.
+        let notes = record.shownNotes
+        if !notes.overview.isEmpty {
+            out += "\n## Summary\n\n\(notes.overview)\n"
+        }
+        if !notes.topics.isEmpty {
+            out += "\n## Topics\n"
+            for topic in notes.topics {
+                let times = "\(MeetingClock.string(topic.from))–\(MeetingClock.string(topic.to))"
+                out += "\n### " + (topic.title.isEmpty ? times : "\(topic.title) (\(times))") + "\n\n"
+                for point in topic.points { out += "- \(point)\n" }
+            }
+        }
+        if !notes.decisions.isEmpty {
+            out += "\n## Decided\n\n"
+            for decision in notes.decisions { out += "- \(decision)\n" }
+        }
+        if !notes.followUps.isEmpty {
+            out += "\n## After the meeting\n\n"
+            for action in notes.followUps {
+                out += "- [ ] \(action.text)" + (action.owner.map { " — \($0)" } ?? "") + "\n"
+            }
         }
 
         let cards = record.cards.filter { !$0.isEmpty }
         if !cards.isEmpty {
-            out += "\n## Notes\n"
+            out += "\n## Pointers\n"
             for card in cards {
                 out += "\n### \(MeetingClock.string(card.from))–\(MeetingClock.string(card.to))\n\n"
                 for point in card.points { out += "- \(point)\n" }

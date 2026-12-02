@@ -6,7 +6,8 @@ import FoundationModels
 /// Everything the meeting notes writer can fail with, each carrying a sentence for the board.
 ///
 /// A failure never costs the meeting anything: the transcript is already saved, a failed card is
-/// retried with the next batch, and a failed summary leaves the previous one standing.
+/// retried with the next batch, a topic the model cannot write is made from its cards' own items,
+/// and a failed overview leaves the previous one standing.
 public enum MeetingNotesFailure: Error, LocalizedError, Sendable, Hashable {
     /// Nothing was said in the stretch. Raised without calling the model.
     case nothingToWrite
@@ -20,7 +21,7 @@ public enum MeetingNotesFailure: Error, LocalizedError, Sendable, Hashable {
     case declined
     /// The answer came back in another language twice. Nothing is translated, ever.
     case languageDrifted
-    /// The summary twice contained a figure that is in neither the previous summary nor the card.
+    /// The overview twice contained a figure that is nowhere in the notes it was written from.
     case inventedNumber
     /// Anything else, already reduced to a sentence.
     case failed(String)
@@ -38,7 +39,7 @@ public enum MeetingNotesFailure: Error, LocalizedError, Sendable, Hashable {
         case .languageDrifted:
             "The notes came back in a different language, so they were not used. Nothing is ever translated."
         case .inventedNumber:
-            "The recap mentioned a figure nobody said, so the previous recap was kept."
+            "The overview mentioned a figure nobody said, so the previous one was kept."
         case .failed(let why):
             why
         }
@@ -63,7 +64,7 @@ public enum MeetingNotesFailure: Error, LocalizedError, Sendable, Hashable {
 /// The outcome of the last call, in counts and durations only, for the log and for the gated tests
 /// that measure the model. Never carries meeting text.
 public struct MeetingNotesReport: Sendable, Hashable {
-    public enum Call: String, Sendable, Hashable { case card, summary }
+    public enum Call: String, Sendable, Hashable { case card, topic, overview }
 
     public var call: Call
     /// Wall-clock seconds for the whole call, both attempts included.
@@ -72,7 +73,7 @@ public struct MeetingNotesReport: Sendable, Hashable {
     public var attempts: Int
     /// How often each deterministic check fired on this call.
     public var firings: [MeetingNotesCheck.Firing: Int]
-    /// Items on the card, or words in the summary, after the checks.
+    /// Items on the card, points in the topic or words in the overview, after the checks.
     public var kept: Int
 
     public init(call: Call, duration: TimeInterval, attempts: Int, firings: [MeetingNotesCheck.Firing: Int], kept: Int) {
@@ -103,9 +104,15 @@ public struct MeetingNotesReport: Sendable, Hashable {
 struct MeetingNotesDraft {
     @Guide(description: "True when the stretch is only greetings, small talk or waiting, with no work discussed.")
     var onlySmallTalk: Bool
-    @Guide(description: "What the group decided or agreed. Empty if nothing was decided.", .maximumCount(3))
+    @Guide(
+        description: "What the people in the meeting decided or agreed between them. A rule or a fact someone explained is not a decision. Empty if nothing was decided.",
+        .maximumCount(3)
+    )
     var decisions: [String]
-    @Guide(description: "Tasks a person said they will do. Empty if none.", .maximumCount(4))
+    @Guide(
+        description: "Tasks someone said they will do, or was asked to do, after the meeting. A rule, a requirement or general advice is not a task. Empty if none.",
+        .maximumCount(4)
+    )
     var actions: [MeetingActionDraft]
     @Guide(
         description: "Short notes, in your own words, on the work discussed. Never a greeting, a question or small talk. Empty if no work was discussed.",
@@ -122,19 +129,48 @@ struct MeetingActionDraft {
     var owner: String?
 }
 
+/// One topic: a name for it and what mattered in it. The title comes first for the reason the
+/// card's flag does — the model generates in declaration order, and naming the subject before
+/// listing commits it to one subject.
+@Generable
+struct MeetingTopicDraft {
+    @Guide(description: "What this part of the meeting was about, in two to six words. A subject, not a sentence.")
+    var title: String
+    @Guide(
+        description: "What matters most in these notes, most important first, with anything repeated said once. Each a full sentence that someone who missed the meeting would understand.",
+        .maximumCount(5)
+    )
+    var points: [String]
+}
+
+/// The overview as sentences. A list of sentences rather than free text because free text came
+/// back as a little document: measured 2026-12-02, "Meeting Notes – Funding and Engagement Rules
+/// The meeting discussed … Action Items Submit nomination form …", headings and all.
+@Generable
+struct MeetingOverviewDraft {
+    @Guide(description: "Two or three plain sentences. No heading, no list.", .maximumCount(3))
+    var sentences: [String]
+}
+
 // MARK: - Writer
 
-/// Writes the live board's pointers and its running summary, entirely on this Mac.
+/// Writes a meeting's pointers and its notes, entirely on this Mac.
 ///
-/// Two small calls rather than one large one. A card reads the new stretch of transcript; the summary
-/// reads only the previous summary and the new card's items, never the raw transcript, so its input
-/// stays a few hundred words however long the meeting runs and the 8192-token context is never
-/// approached after three hours.
+/// Small calls, each with one job, rather than one large one:
+///
+/// - a **card** reads a stretch of transcript and notes its points, decisions and tasks;
+/// - a **topic** reads the cards of one subject and keeps a title and the few points that matter;
+/// - the **overview** reads the topics and says in two or three sentences what the meeting was about.
+///
+/// Only a card ever reads the transcript. Everything above it reads notes, so its input stays a few
+/// hundred words however long the meeting runs and the 8192-token context is never approached.
+/// Which cards make one topic is decided in code (`MeetingOutline`), not by the model.
 ///
 /// Every answer is checked in code before it is used, because a prompt is not a guard
 /// (`MeetingNotesCheck`): a figure nobody said is dropped, a pointer already on the board is
-/// dropped, an owner whose name was never said loses the name, and a summary that changed language
-/// or gained a figure is asked for once more and otherwise discarded in favour of the last good one.
+/// dropped, an owner whose name was never said loses the name, a "task" nobody took on and a
+/// "decision" nobody agreed to are kept only as points, and an overview that changed language or
+/// gained a figure is asked for once more and otherwise discarded in favour of the last good one.
 ///
 /// A fresh `LanguageModelSession` per call and greedy sampling, as in `TextRefiner`: a reused
 /// session would let the previous stretch condition the next, and temperature is what turns notes
@@ -142,19 +178,18 @@ struct MeetingActionDraft {
 public actor MeetingNotesWriter {
 
     private let model = SystemLanguageModel.default
-    private var running: [UUID: Task<String, any Error>] = [:]
     private var runningCards: [UUID: Task<MeetingNotesDraft, any Error>] = [:]
+    private var runningTopics: [UUID: Task<MeetingTopicDraft, any Error>] = [:]
+    private var runningOverviews: [UUID: Task<MeetingOverviewDraft, any Error>] = [:]
 
     /// What the last call did, in counts. Read by the controller for its log line and by the gated
     /// tests for their measurements.
     public private(set) var lastReport: MeetingNotesReport?
 
-    /// The summary's ceiling in words: about forty-five seconds read aloud, which is as long as a
-    /// recap can run before the room stops listening.
-    static let summaryWordLimit = 120
-    /// How many earlier items are shown to the card call as "already noted". All earlier items are
-    /// still checked for duplicates in code; this only bounds the prompt.
-    static let alreadyNotedInPrompt = 8
+    /// The overview's ceiling in words: it is the paragraph over the topics, not the notes.
+    static let overviewWordLimit = 80
+    /// The most points one topic keeps. Must match `MeetingTopicDraft`'s guide.
+    static let topicPoints = 5
     /// Tokens kept free for instructions, schema and answer when estimating whether a stretch fits.
     static let contextReserve = 1800
     static let bytesPerTokenEstimate = 3
@@ -198,7 +233,7 @@ public actor MeetingNotesWriter {
         let source = spoken.map(\.text).joined(separator: "\n")
         let earlierItems = earlier.flatMap(MeetingNotesCheck.items(of:))
         let language = Self.languageName(for: localeIdentifier)
-        var prompt = Self.cardPrompt(lines: spoken, alreadyNoted: Array(earlierItems.suffix(Self.alreadyNotedInPrompt)), title: title, language: language)
+        var prompt = Self.cardPrompt(lines: spoken, title: title, language: language)
         if prompt.utf8.count / Self.bytesPerTokenEstimate > model.contextSize - Self.contextReserve {
             throw MeetingNotesFailure.tooLong
         }
@@ -219,7 +254,8 @@ public actor MeetingNotesWriter {
                 decisions: draft.decisions,
                 actions: draft.actions.map { MeetingAction(text: $0.task, owner: $0.owner) },
                 source: title + "\n" + source,
-                earlier: earlierItems
+                earlier: earlierItems,
+                said: spoken.map(\.text)
             )
             firings.merge(vetted.firings, uniquingKeysWith: +)
             let card = MeetingCard(
@@ -242,37 +278,102 @@ public actor MeetingNotesWriter {
         }
     }
 
-    // MARK: Summary
+    // MARK: Topic
 
-    /// The running summary, rewritten to cover `card` too: three to six sentences a person can read
-    /// aloud, in the meeting's language, at most ``summaryWordLimit`` words. An empty card returns
-    /// `previous` without calling the model.
+    /// The cards of one subject as a topic: a title and the points that matter, at most
+    /// ``topicPoints``. `nil` when the cards hold nothing.
+    ///
+    /// Never fails for want of the model: a topic it cannot write, or writes in a way the checks
+    /// reject twice, is made from the cards' own items instead (`MeetingOutline.plainTopic`), so
+    /// the notes always cover the whole meeting.
+    public func topic(
+        from cards: [MeetingCard], id: UUID = UUID(), title: String, localeIdentifier: String
+    ) async throws -> MeetingTopic? {
+        let own = cards.filter { !$0.isEmpty }.sorted { $0.from < $1.from }
+        guard let plain = MeetingOutline.plainTopic(from: own, id: id, limit: Self.topicPoints) else { return nil }
+        if case .unavailable = availability(localeIdentifier: localeIdentifier) { return plain }
+
+        let started = Date()
+        let labels = NoteLabels(localeIdentifier: localeIdentifier)
+        var prompt = Self.topicPrompt(cards: own, title: title, labels: labels)
+        guard prompt.utf8.count / Self.bytesPerTokenEstimate <= model.contextSize - Self.contextReserve else { return plain }
+        let basis = title + "\n" + own.flatMap { Self.noteLines(of: $0, labels: labels) }.joined(separator: "\n")
+
+        var attempts = 0
+        var firings: [MeetingNotesCheck.Firing: Int] = [:]
+        while attempts < 2 {
+            attempts += 1
+            let draft: MeetingTopicDraft
+            do {
+                draft = try await generateTopic(prompt: prompt)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Busy or throttled is usually over in a moment; anything else fails again at once.
+                if attempts < 2 { try await Task.sleep(for: .seconds(1)); continue }
+                break
+            }
+            // The notes mark a decision and a task with a word in front; the model copies it.
+            let points = draft.points.map { labels.unlabelled($0) }
+            let vetted = MeetingNotesCheck.vetTopic(title: draft.title, points: points, basis: basis, limit: Self.topicPoints)
+            firings.merge(vetted.firings, uniquingKeysWith: +)
+            guard !vetted.points.isEmpty else { break }
+            if TextRefiner.languageDrifted(from: basis, to: vetted.points.joined(separator: "\n")) {
+                firings[.languageDrift, default: 0] += 1
+                if attempts < 2 {
+                    try Task.checkCancellation()
+                    prompt += "\n\nWrite in \(Self.languageName(for: localeIdentifier))."
+                    continue
+                }
+                break
+            }
+            finish(.topic, started: started, attempts: attempts, firings: firings, kept: vetted.points.count)
+            return MeetingTopic(id: id, title: vetted.title, from: plain.from, to: plain.to, points: vetted.points)
+        }
+        firings[.plainTopic, default: 0] += 1
+        finish(.topic, started: started, attempts: attempts, firings: firings, kept: plain.points.count)
+        return plain
+    }
+
+    // MARK: Overview
+
+    /// Two or three sentences over the topics: what the meeting is about and what has come of it,
+    /// in the meeting's language, at most ``overviewWordLimit`` words.
+    ///
+    /// Written from the topics, not from the transcript and not from its own previous version, so
+    /// the first ten minutes weigh what the last ten do. The rolling recap this replaces was
+    /// rewritten from itself after every card, and by the end of a long meeting described its end.
     ///
     /// Throws ``MeetingNotesFailure/languageDrifted`` or ``MeetingNotesFailure/inventedNumber`` when
-    /// both attempts fail a check; the caller keeps `previous`. A recap that is merely too long is
-    /// asked for once more, shorter, and then cut in code — see `MeetingNotesCheck.trimmed`.
-    public func updatedSummary(previous: String, adding card: MeetingCard, localeIdentifier: String) async throws -> String {
-        let previous = previous.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !card.isEmpty else { return previous }
+    /// both attempts fail a check; the caller keeps the overview it had.
+    public func overview(
+        title: String, topics: [MeetingTopic], decisions: [String], followUps: [MeetingAction],
+        localeIdentifier: String, finished: Bool
+    ) async throws -> String {
+        guard !topics.isEmpty else { return "" }
         try requireModel(localeIdentifier)
 
         let started = Date()
         let language = Self.languageName(for: localeIdentifier)
-        let basis = ([previous] + MeetingNotesCheck.items(of: card)).joined(separator: "\n")
-        var prompt = Self.summaryPrompt(previous: previous, card: card, localeIdentifier: localeIdentifier)
+        var prompt = Self.overviewPrompt(
+            title: title, topics: topics, decisions: decisions, followUps: followUps, localeIdentifier: localeIdentifier
+        )
+        let basis = prompt
+        let instructions = finished ? Self.overviewInstructions : Self.liveOverviewInstructions
 
         var attempts = 0
         var firings: [MeetingNotesCheck.Firing: Int] = [:]
-        var failure = MeetingNotesFailure.failed("The recap could not be written this time. The previous recap was kept.")
+        var failure = MeetingNotesFailure.failed("The overview could not be written this time. The previous one was kept.")
         while attempts < 2 {
             attempts += 1
-            let raw = try await generateText(prompt: prompt, instructions: Self.summaryInstructions, maxTokens: 450)
-            let verdict = MeetingNotesCheck.vetSummary(raw, basis: basis, wordLimit: Self.summaryWordLimit, finalAttempt: attempts == 2)
+            let draft = try await generateOverview(prompt: prompt, instructions: instructions)
+            let raw = draft.sentences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+            let verdict = MeetingNotesCheck.vetSummary(raw, basis: basis, wordLimit: Self.overviewWordLimit, finalAttempt: attempts == 2)
             firings.merge(verdict.firings, uniquingKeysWith: +)
             switch verdict.result {
-            case .success(let summary):
-                finish(.summary, started: started, attempts: attempts, firings: firings, kept: CleanUpCheck.words(in: summary).count)
-                return summary
+            case .success(let overview):
+                finish(.overview, started: started, attempts: attempts, firings: firings, kept: CleanUpCheck.words(in: overview).count)
+                return overview
             case .failure(let problem):
                 failure = problem
                 try Task.checkCancellation()
@@ -280,22 +381,114 @@ public actor MeetingNotesWriter {
                 // what went wrong — one plain sentence, appended rather than added to the
                 // instructions, so it does not dilute them on the first attempt.
                 switch problem {
-                case .languageDrifted: prompt += "\n\nWrite the recap in \(language)."
+                case .languageDrifted: prompt += "\n\nWrite in \(language)."
                 case .inventedNumber: prompt += "\n\nUse no number that is not written above."
-                default: prompt += "\n\nWrite at most six short sentences in all, merging older points."
+                default: prompt += "\n\nWrite at most three short sentences."
                 }
             }
         }
-        finish(.summary, started: started, attempts: attempts, firings: firings, kept: 0)
+        finish(.overview, started: started, attempts: attempts, firings: firings, kept: 0)
         throw failure
+    }
+
+    // MARK: A transcript, after the call
+
+    /// Cards for a whole transcript, a stretch at a time: what the closing pass is written from
+    /// once the after-call transcript is in.
+    ///
+    /// A stretch the model declines or cannot note is left out; the others still stand. Only a
+    /// model that cannot run at all, or a cancellation, stops it.
+    public func cards(
+        for lines: [MeetingLine], title: String, localeIdentifier: String,
+        progress: @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async throws -> [MeetingCard] {
+        try requireModel(localeIdentifier)
+        let stretches = MeetingOutline.stretches(MeetingOutline.split(lines))
+        var cards: [MeetingCard] = []
+        for (index, stretch) in stretches.enumerated() {
+            try Task.checkCancellation()
+            progress(index, stretches.count)
+            do {
+                cards.append(try await card(for: stretch, earlier: cards, title: title, localeIdentifier: localeIdentifier))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch MeetingNotesFailure.modelUnavailable(let why) {
+                throw MeetingNotesFailure.modelUnavailable(why)
+            } catch {
+                continue
+            }
+        }
+        return cards
+    }
+
+    // MARK: The closing pass
+
+    /// The meeting's notes, written once it is over: its cards cut into topics with every boundary
+    /// chosen at once, each topic written, the decisions and tasks with their repeats merged, and
+    /// the overview.
+    ///
+    /// The lists are not picked over by the model. That was tried (2026-12-02): asked for the real
+    /// tasks in a list of eight, three of them real, it kept one and two rules. Whether a task was
+    /// taken on is decided where it was said, on the card (`MeetingNotesCheck.isCommitted`).
+    ///
+    /// - Parameters:
+    ///   - lines: the transcript the cards were written from; it decides where the topics change.
+    ///   - reusing: the topics built up while the meeting ran. One that covers exactly the stretch
+    ///     the closing pass arrives at is kept as it is, without asking again.
+    ///   - previousOverview: kept when the overview cannot be written.
+    ///   - progress: step done, of how many.
+    public func notes(
+        cards: [MeetingCard], lines: [MeetingLine], title: String, localeIdentifier: String,
+        duration: TimeInterval, stage: MeetingNotes.Stage, reusing: [MeetingTopic] = [],
+        previousOverview: String = "", progress: @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async throws -> MeetingNotes {
+        let own = cards.filter { !$0.isEmpty }.sorted { $0.from < $1.from }
+        guard !own.isEmpty else { return MeetingNotes(overview: previousOverview, stage: stage) }
+        try requireModel(localeIdentifier)
+
+        let count = MeetingOutline.topicCount(cards: own.count, duration: duration)
+        let runs = MeetingOutline.chapters(texts: own.map { MeetingOutline.text(of: $0, in: lines) }, count: count)
+        let steps = runs.count + 1
+
+        var topics: [MeetingTopic] = []
+        for (index, run) in runs.enumerated() {
+            try Task.checkCancellation()
+            progress(index, steps)
+            let group = Array(own[run])
+            guard let first = group.first, let last = group.last else { continue }
+            if let kept = reusing.first(where: { abs($0.from - first.from) < 0.01 && abs($0.to - last.to) < 0.01 && !$0.points.isEmpty }) {
+                topics.append(kept)
+            } else if let written = try await topic(from: group, title: title, localeIdentifier: localeIdentifier) {
+                topics.append(written)
+            }
+        }
+
+        progress(runs.count, steps)
+        let decisions = MeetingOutline.decisions(own)
+        let tasks = MeetingOutline.followUps(own)
+        var overview = previousOverview
+        do {
+            overview = try await self.overview(
+                title: title, topics: topics, decisions: decisions, followUps: tasks,
+                localeIdentifier: localeIdentifier, finished: true
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // The topics stand without it.
+        }
+        progress(steps, steps)
+        return MeetingNotes(overview: overview, topics: topics, decisions: decisions, followUps: tasks, stage: stage)
     }
 
     /// Stop every generation in flight. The callers get `CancellationError`.
     public func cancel() async {
-        for task in running.values { task.cancel() }
         for task in runningCards.values { task.cancel() }
-        running.removeAll()
+        for task in runningTopics.values { task.cancel() }
+        for task in runningOverviews.values { task.cancel() }
         runningCards.removeAll()
+        runningTopics.removeAll()
+        runningOverviews.removeAll()
     }
 
     // MARK: - Instructions and prompts
@@ -308,27 +501,45 @@ public actor MeetingNotesWriter {
         Write in the language of the transcript.
         """
 
-    /// No "past tense" here, though the recap is mostly past. Measured 2026-11-30: with "in the past
-    /// tense" the model turned every to-do into a done deed — "The revised quote was sent to
-    /// Northwind by Friday" — which is a false statement read aloud to the people who know better.
-    /// "Keeping each task as still to be done", with tasks given owner-first ("Budi: run two
-    /// sessions"), gave "Budi will run two training sessions" and "Budi Santoso akan mengirimkan
-    /// kontrak".
-    static let summaryInstructions = """
-        You write a short recap of a meeting so far, to be read aloud to the people in it. \
-        Combine the earlier recap and the new notes into three to six plain sentences, keeping each task as still to be done. \
-        Use only what they say, in their language.
+    /// Three clauses, as everywhere. What a point is, and how many, is in the `@Guide`.
+    static let topicInstructions = """
+        You write up one part of a work meeting from the notes taken during it. \
+        Keep only what matters most, never adding a name, number or fact. \
+        Write in the language of the notes.
         """
 
-    /// The stretch as "[mm:ss] You: …" lines, after the earlier items the model must not repeat.
-    static func cardPrompt(lines: [MeetingLine], alreadyNoted: [String], title: String, language: String) -> String {
+    /// No "past tense" here, though an overview is mostly past. Measured 2026-11-30 on the recap
+    /// this replaced: with "in the past tense" the model turned every to-do into a done deed — "The
+    /// revised quote was sent to Northwind by Friday" — which is a false statement read aloud to
+    /// the people who know better. "Keeping each task as still to be done", with tasks given
+    /// owner-first ("Budi: run two sessions"), gave "Budi will run two training sessions" and "Budi
+    /// Santoso akan mengirimkan kontrak".
+    static let overviewInstructions = """
+        You write the opening lines of a meeting's notes for someone who was not there. \
+        In two or three plain sentences, say what the meeting was about and what came out of it, keeping each task as still to be done. \
+        Use only what the notes say, in their language.
+        """
+
+    /// The same while the meeting is still running, when the overview is what READ OUT shows.
+    static let liveOverviewInstructions = """
+        You write the opening lines of the notes of a meeting still going on, to be read aloud to the people in it. \
+        In two or three plain sentences, say what the meeting is about and what has come out of it so far, keeping each task as still to be done. \
+        Use only what the notes say, in their language.
+        """
+
+    /// The stretch as "[mm:ss] You: …" lines.
+    ///
+    /// Nothing about what earlier cards hold. The prompt used to open with the last eight items
+    /// under "Already noted, do not repeat", and the model repeated exactly those. Measured
+    /// 2026-12-02 on a two-hour call cut into 47 stretches: with the list, 15 stretches ended as
+    /// empty cards — every item on them a copy of an earlier one, 241 copies dropped in all — and
+    /// the cards held 79 points; without it, no card was empty, 6 repeats were dropped, and the
+    /// cards held 223 points. Repeats are a job for the check in code, which does not get tempted.
+    static func cardPrompt(lines: [MeetingLine], title: String, language: String) -> String {
         var parts: [String] = []
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { parts.append("Meeting: \(name)") }
         parts.append("Language: \(language)")
-        if !alreadyNoted.isEmpty {
-            parts.append("Already noted, do not repeat:\n" + alreadyNoted.map { "- \($0)" }.joined(separator: "\n"))
-        }
         let transcript = lines
             .map { "[\(MeetingClock.string($0.start))] \($0.speaker.label): \($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
             .joined(separator: "\n")
@@ -336,51 +547,88 @@ public actor MeetingNotesWriter {
         return parts.joined(separator: "\n\n")
     }
 
-    /// The previous recap and the card, under headings in the meeting's language.
-    ///
-    /// Headings in the meeting's language because English ones leaked: measured 2026-11-30, an
-    /// Indonesian recap came back ending "To do: kirim kontrak ke Northwind (Budi Santoso)", and an
-    /// empty "(nothing yet)" recap was narrated as "Tidak ada rekaman sebelumnya". So an empty recap
-    /// is left out altogether, and a task's owner comes first ("Budi: …") — an owner in brackets after
-    /// the task was read as "I will check … (Budi)".
-    static func summaryPrompt(previous: String, card: MeetingCard, localeIdentifier: String) -> String {
-        let labels = SummaryLabels(localeIdentifier: localeIdentifier)
-        var parts = [labels.language]
-        if !previous.isEmpty { parts.append("\(labels.recap):\n\(previous)") }
-        var notes: [String] = []
-        if !card.points.isEmpty {
-            notes.append("\(labels.discussed):\n" + card.points.map { "- \($0)" }.joined(separator: "\n"))
+    /// One card's items as note lines: points bare, a decision and a task under the meeting-language
+    /// word for it, a task's owner first.
+    static func noteLines(of card: MeetingCard, labels: NoteLabels) -> [String] {
+        card.points
+            + card.decisions.map { "\(labels.decided): \($0)" }
+            + card.actions.map { "\(labels.willDo): \(taskLine($0))" }
+    }
+
+    /// "Budi: send the quote". Owner first — an owner in brackets after the task was read as "I
+    /// will check … (Budi)" (measured 2026-11-30).
+    static func taskLine(_ action: MeetingAction) -> String {
+        (action.owner.map { "\($0): " } ?? "") + action.text
+    }
+
+    /// The notes of one topic's cards, each under the time it started.
+    static func topicPrompt(cards: [MeetingCard], title: String, labels: NoteLabels) -> String {
+        var parts: [String] = []
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { parts.append("\(labels.meeting): \(name)") }
+        parts.append(labels.language)
+        let notes = cards.map { card in
+            "[\(MeetingClock.string(card.from))]\n" + noteLines(of: card, labels: labels).map { "- \($0)" }.joined(separator: "\n")
         }
-        if !card.decisions.isEmpty {
-            notes.append("\(labels.decided):\n" + card.decisions.map { "- \($0)" }.joined(separator: "\n"))
-        }
-        if !card.actions.isEmpty {
-            notes.append("\(labels.willDo):\n" + card.actions.map { action in
-                "- " + (action.owner.map { "\($0): " } ?? "") + action.text
-            }.joined(separator: "\n"))
-        }
-        parts.append("\(labels.newNotes):\n" + notes.joined(separator: "\n"))
+        parts.append("\(labels.notes):\n" + notes.joined(separator: "\n"))
         return parts.joined(separator: "\n\n")
     }
 
-    /// The summary prompt's headings. Indonesian and English are the languages meetings are held in;
-    /// any other language gets the English headings.
-    struct SummaryLabels {
-        var language, recap, newNotes, discussed, decided, willDo: String
+    /// The topics, each with its first two points, then what was decided and what is to do.
+    ///
+    /// Headings in the meeting's language because English ones leaked: measured 2026-11-30, an
+    /// Indonesian recap came back ending "To do: kirim kontrak ke Northwind (Budi Santoso)". Two
+    /// points a topic and six of each list, so a three-hour meeting's prompt is still a few hundred
+    /// words.
+    static func overviewPrompt(
+        title: String, topics: [MeetingTopic], decisions: [String], followUps: [MeetingAction], localeIdentifier: String
+    ) -> String {
+        let labels = NoteLabels(localeIdentifier: localeIdentifier)
+        var parts = [labels.language]
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { parts.append("\(labels.meeting): \(name)") }
+        let lines = topics.map { topic in
+            let points = topic.points.prefix(2).joined(separator: " ")
+            return "- " + (topic.title.isEmpty ? points : "\(topic.title): \(points)")
+        }
+        parts.append("\(labels.discussed):\n" + lines.joined(separator: "\n"))
+        if !decisions.isEmpty {
+            parts.append("\(labels.decided):\n" + decisions.prefix(6).map { "- \($0)" }.joined(separator: "\n"))
+        }
+        if !followUps.isEmpty {
+            parts.append("\(labels.willDo):\n" + followUps.prefix(6).map { "- \(taskLine($0))" }.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// The prompts' headings. Indonesian and English are the languages meetings are held in; any
+    /// other language gets the English headings.
+    struct NoteLabels {
+        var language, meeting, notes, discussed, decided, willDo: String
 
         init(localeIdentifier: String) {
             if Locale(identifier: localeIdentifier).language.languageCode?.identifier == "id" {
-                self.init("Bahasa: Indonesia", "Rangkuman sejauh ini", "Catatan baru", "Dibahas", "Diputuskan", "Akan dikerjakan")
+                self.init("Bahasa: Indonesia", "Rapat", "Catatan", "Dibahas", "Diputuskan", "Akan dikerjakan")
             } else {
                 let name = MeetingNotesWriter.languageName(for: localeIdentifier)
-                self.init("Language: \(name)", "Recap so far", "New notes", "Discussed", "Decided", "Will do")
+                self.init("Language: \(name)", "Meeting", "Notes", "Discussed", "Decided", "Will do")
             }
         }
 
-        private init(_ language: String, _ recap: String, _ newNotes: String, _ discussed: String, _ decided: String, _ willDo: String) {
+        /// `point` without a leading "Decided:" or "Will do:".
+        func unlabelled(_ point: String) -> String {
+            let trimmed = point.trimmingCharacters(in: .whitespacesAndNewlines)
+            for label in [decided, willDo] where trimmed.lowercased().hasPrefix(label.lowercased() + ":") {
+                let rest = trimmed.dropFirst(label.count + 1).trimmingCharacters(in: .whitespaces)
+                return rest.prefix(1).uppercased() + rest.dropFirst()
+            }
+            return trimmed
+        }
+
+        private init(_ language: String, _ meeting: String, _ notes: String, _ discussed: String, _ decided: String, _ willDo: String) {
             self.language = language
-            self.recap = recap
-            self.newNotes = newNotes
+            self.meeting = meeting
+            self.notes = notes
             self.discussed = discussed
             self.decided = decided
             self.willDo = willDo
@@ -422,11 +670,26 @@ public actor MeetingNotesWriter {
         }
     }
 
-    private func generateText(prompt: String, instructions: String, maxTokens: Int) async throws -> String {
+    private func generateTopic(prompt: String) async throws -> MeetingTopicDraft {
         let id = UUID()
-        let task = Task { try await Self.respondText(prompt: prompt, instructions: instructions, maxTokens: maxTokens) }
-        running[id] = task
-        defer { running[id] = nil }
+        let task = Task { try await Self.respondTopic(prompt: prompt) }
+        runningTopics[id] = task
+        defer { runningTopics[id] = nil }
+        do {
+            return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled || task.isCancelled { throw CancellationError() }
+            throw Self.failure(for: error)
+        }
+    }
+
+    private func generateOverview(prompt: String, instructions: String) async throws -> MeetingOverviewDraft {
+        let id = UUID()
+        let task = Task { try await Self.respondOverview(prompt: prompt, instructions: instructions) }
+        runningOverviews[id] = task
+        defer { runningOverviews[id] = nil }
         do {
             return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         } catch is CancellationError {
@@ -448,9 +711,24 @@ public actor MeetingNotesWriter {
         ).content
     }
 
-    private nonisolated static func respondText(prompt: String, instructions: String, maxTokens: Int) async throws -> String {
+    private nonisolated static func respondTopic(prompt: String) async throws -> MeetingTopicDraft {
+        let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: Instructions(topicInstructions))
+        return try await session.respond(
+            to: Prompt(prompt),
+            generating: MeetingTopicDraft.self,
+            includeSchemaInPrompt: true,
+            options: options(maxTokens: 500)
+        ).content
+    }
+
+    private nonisolated static func respondOverview(prompt: String, instructions: String) async throws -> MeetingOverviewDraft {
         let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: Instructions(instructions))
-        return try await session.respond(to: Prompt(prompt), options: options(maxTokens: maxTokens)).content
+        return try await session.respond(
+            to: Prompt(prompt),
+            generating: MeetingOverviewDraft.self,
+            includeSchemaInPrompt: true,
+            options: options(maxTokens: 320)
+        ).content
     }
 
     private func finish(_ call: MeetingNotesReport.Call, started: Date, attempts: Int, firings: [MeetingNotesCheck.Firing: Int], kept: Int) {

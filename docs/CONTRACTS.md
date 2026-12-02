@@ -506,6 +506,26 @@ are **engine**; `App/MeetingController.swift` is **app**; the `Meeting*` views a
 rules hold across them: a meeting's text never goes into `history.json` or a log (it lives in
 `<support>/meetings/<folder>/meeting.json`), and nothing records without the user's click.
 
+**Meeting notes by topic** (2026-12-02). `Data/MeetingOutline.swift` is **data** and pure: where one
+topic ends and the next begins, which items are the same item, and how a transcript is cut into
+stretches are all decided there, in code, never by the model. It uses `MeetingEcho.words` and nothing
+from `Engine/`. Four rules hold:
+
+- `MeetingRecord.notes` (`MeetingNotes`: overview, topics, decisions, follow-ups, a stage) is what
+  the board, the read-out and the Markdown file show. It is optional so records written before it
+  still decode; every reader goes through `shownNotes`, which builds the same shape from an old
+  record's `summary` and cards. `summary` is kept equal to `notes.overview` whenever notes are
+  written, for the one reader that still takes it (the first line shown in the Meetings list).
+- Notes are built in three steps and each has one owner. A **card** reads a stretch of transcript; a
+  **topic** reads the cards of one subject; the **overview** reads the topics. Nothing later than a
+  card reads the transcript, so a two-hour call never has to fit in one request.
+- A task is listed under "After the meeting" only when the sentence it came from takes it on, and a
+  decision only when the sentence agrees to it (`MeetingNotesCheck.taken`, `isAgreed`). An item that
+  fails is moved to the card's points, never dropped. The model is asked for both lists and never
+  trusted with either — RECON, "Meeting notes by topic", has what asking it to choose measured.
+- `stage` says which transcript the notes were written from: `.live` while recording, `.closed` at
+  Stop, `.accurate` once the after-call transcript has been re-read. The board states it.
+
 **Scripting, voices, marks and the watch folder** (2026-12-01) follow the same rule.
 `Data/FillerFilter.swift`, `Data/SpokenMarks.swift`, `Data/MeetingVoices.swift`,
 `Data/MeetingEcho.swift` (2026-12-02),

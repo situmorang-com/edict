@@ -41,6 +41,8 @@ public final class MeetingController {
     @ObservationIgnored private var notesTask: Task<Void, Never>?
     @ObservationIgnored private var notesInFlight = false
     @ObservationIgnored private var forceNotes = false
+    /// Meetings whose notes are being written by the closing pass right now.
+    @ObservationIgnored private var closingNotes: Set<UUID> = []
     /// How many microphone lines of this meeting were the call heard through the speakers. A count
     /// for the log; the lines themselves are gone.
     @ObservationIgnored private var echoLinesDropped = 0
@@ -427,7 +429,7 @@ public final class MeetingController {
         let locale = state.record.localeIdentifier
         do {
             var card = try await writer.card(
-                for: batch, earlier: state.record.cards, title: state.record.title, localeIdentifier: locale
+                for: batch, earlier: state.record.cards, title: Self.notesTitle(state.record), localeIdentifier: locale
             )
             // The card always covers its whole batch, empty or not, so small talk is not re-sent.
             card.from = batch.first?.start ?? covered
@@ -436,13 +438,14 @@ public final class MeetingController {
             state.record.cards.append(card)
             store.saveSoon(state.record)
             if !card.isEmpty {
-                let summary = try await writer.updatedSummary(
-                    previous: state.record.summary, adding: card, localeIdentifier: locale
-                )
+                do {
+                    try await buildUp(state, locale: locale)
+                } catch let failure as MeetingNotesFailure {
+                    // Only the overview can fail here, and the one before it still stands. Not a
+                    // reason to stop: at the end of a meeting there may be more stretches waiting.
+                    Log.engine.notice("meeting overview kept as it was: \(failure.kind, privacy: .public)")
+                }
                 guard live === state else { return true }
-                state.record.summary = summary
-                state.record.summaryUpdatedAt = Date()
-                store.saveSoon(state.record)
             }
             state.notesStatus = .waiting(nextAt: policy.nextDue(lastCardAt: card.createdAt, meetingStartedAt: state.record.startedAt))
             Log.engine.info("meeting card: \(card.points.count + card.decisions.count + card.actions.count, privacy: .public) items from \(batch.count, privacy: .public) lines")
@@ -452,6 +455,139 @@ public final class MeetingController {
         } catch {
             state.notesStatus = .failed(error.localizedDescription)
             return false
+        }
+    }
+
+    // MARK: Building the notes up
+
+    /// The title as the notes are told it: nothing while it is still the one a meeting starts
+    /// with. That one names the call app and the hour, and a model shown "Meeting: Microsoft Teams
+    /// — 2 Dec 09:39" takes Teams for the subject.
+    static func notesTitle(_ record: MeetingRecord) -> String {
+        record.title == defaultTitle(app: record.app, at: record.startedAt) ? "" : record.title
+    }
+
+    /// Fit the newest card into the notes: into the topic still open when it is about the same
+    /// thing, into a new topic when the talk has moved on (`MeetingOutline.continues`). The topic
+    /// is then written again from all its cards, which is where it is decided what of the new
+    /// stretch matters enough to stay; then the lists, then the overview.
+    ///
+    /// Throws what the overview throws — a `MeetingNotesFailure` — after the topic and the lists
+    /// are already in place, or a cancellation.
+    private func buildUp(_ state: MeetingLiveState, locale: String) async throws {
+        let cards = state.record.cards.filter { !$0.isEmpty }.sorted { $0.from < $1.from }
+        guard let newest = cards.last else { return }
+        var notes = state.record.notes ?? MeetingNotes(stage: .live)
+        notes.stage = .live
+        let title = Self.notesTitle(state.record)
+        let lines = state.record.lines
+
+        var open = notes.topics.last
+        if !MeetingOutline.joinsOpenTopic(cards, lines: lines, open: open) { open = nil }
+        let openCards = open.map { topic in cards.filter { $0.from >= topic.from - 0.001 && $0.id != newest.id } } ?? []
+        guard let topic = try await writer.topic(
+            from: openCards + [newest], id: open?.id ?? UUID(), title: title, localeIdentifier: locale
+        ), live === state else { return }
+        if open == nil { notes.topics.append(topic) } else { notes.topics[notes.topics.count - 1] = topic }
+        notes.decisions = MeetingOutline.decisions(cards)
+        notes.followUps = MeetingOutline.followUps(cards)
+        notes.updatedAt = Date()
+        state.record.notes = notes
+        store.saveSoon(state.record)
+
+        let overview = try await writer.overview(
+            title: title, topics: notes.topics, decisions: notes.decisions, followUps: notes.followUps,
+            localeIdentifier: locale, finished: false
+        )
+        guard live === state else { return }
+        notes.overview = overview
+        notes.updatedAt = Date()
+        state.record.notes = notes
+        state.record.summary = overview
+        state.record.summaryUpdatedAt = notes.updatedAt
+        store.saveSoon(state.record)
+    }
+
+    // MARK: The closing pass
+
+    private func record(_ id: UUID) -> MeetingRecord? {
+        if let live, live.record.id == id { return live.record }
+        return store.meetings.first { $0.id == id }
+    }
+
+    private func update(_ id: UUID, _ change: (inout MeetingRecord) -> Void) {
+        if let live, live.record.id == id {
+            change(&live.record)
+            try? store.save(live.record)
+        } else if var saved = store.meetings.first(where: { $0.id == id }) {
+            change(&saved)
+            try? store.save(saved)
+        }
+    }
+
+    /// Write a finished meeting's notes: its cards cut into topics with every boundary chosen at
+    /// once, the decisions and tasks merged, the overview.
+    ///
+    /// With `fromAccurate` the cards are first written afresh over the after-call transcript,
+    /// which heard the meeting better than the live one did, and the notes are rebuilt on those.
+    /// The pointers taken during the meeting stay as they were; they are the record of what the
+    /// board showed.
+    ///
+    /// Works by id, on the open board's meeting or a saved one: the after-call pass finishes long
+    /// after the board may have moved on.
+    private func writeNotes(for id: UUID, fromAccurate: Bool) async {
+        guard !closingNotes.contains(id), let record = record(id) else { return }
+        let locale = record.localeIdentifier
+        if case .unavailable = await writer.availability(localeIdentifier: locale) { return }
+        closingNotes.insert(id)
+        defer { closingNotes.remove(id) }
+
+        let status: @MainActor (MeetingLiveState.NotesStatus) -> Void = { [weak self] status in
+            guard let live = self?.live, live.record.id == id, !live.phase.isLive else { return }
+            live.notesStatus = status
+        }
+        status(.finalising(done: 0, of: 0))
+        let title = Self.notesTitle(record)
+        let duration = record.duration ?? (record.lines.map(\.end).max() ?? 0)
+        do {
+            var cards = record.cards
+            var lines = record.lines
+            var stage = MeetingNotes.Stage.closed
+            var before = 0
+            if fromAccurate, let accurate = record.accurateLines, !accurate.isEmpty {
+                lines = MeetingOutline.split(accurate)
+                let stretches = MeetingOutline.stretches(lines).count
+                let total = stretches + MeetingOutline.topicCount(cards: stretches, duration: duration) + 1
+                cards = try await writer.cards(for: accurate, title: title, localeIdentifier: locale) { done, _ in
+                    Task { @MainActor in status(.finalising(done: done, of: total)) }
+                }
+                stage = .accurate
+                before = stretches
+            }
+            let notes = try await writer.notes(
+                cards: cards, lines: lines, title: title, localeIdentifier: locale, duration: duration,
+                stage: stage, reusing: fromAccurate ? [] : record.notes?.topics ?? [],
+                previousOverview: record.notes?.overview ?? record.summary
+            ) { [before] done, of in
+                Task { @MainActor in status(.finalising(done: before + done, of: before + of)) }
+            }
+            // Let the last progress hop land before the status is cleared.
+            await Task.yield()
+            guard !notes.topics.isEmpty else {
+                status(.idle)
+                return
+            }
+            update(id) { record in
+                record.notes = notes
+                if !notes.overview.isEmpty { record.summary = notes.overview }
+                record.summaryUpdatedAt = notes.updatedAt
+            }
+            status(.idle)
+            Log.engine.notice("meeting notes closed: \(notes.topics.count, privacy: .public) topics, \(notes.decisions.count, privacy: .public) decisions, \(notes.followUps.count, privacy: .public) follow-ups, stage \(stage.rawValue, privacy: .public)")
+        } catch is CancellationError {
+            status(.idle)
+        } catch {
+            status(.failed(error.localizedDescription))
         }
     }
 
@@ -493,7 +629,13 @@ public final class MeetingController {
                 MeetingVoices.setMine(letter, isMine, in: &state.record)
                 self.store.saveSoon(state.record)
             },
-            playLine: { [weak self] line in self?.play(line) }
+            playLine: { [weak self] line in self?.play(line) },
+            rewriteNotes: { [weak self] in
+                guard let self, let state = self.live, state.phase == .finished else { return }
+                let id = state.record.id
+                let accurate = state.record.accurateLines?.isEmpty == false
+                Task { await self.writeNotes(for: id, fromAccurate: accurate) }
+            }
         )
     }
 
@@ -606,6 +748,9 @@ public final class MeetingController {
             Log.data.error("meeting save failed")
         }
         Log.engine.notice("meeting finished: \(state.record.lines.count, privacy: .public) lines, \(state.record.cards.count, privacy: .public) cards, \(self.echoLinesDropped, privacy: .public) microphone lines dropped as echo")
+        // The closing pass before the after-call one, not beside it: they would share the machine,
+        // and the notes are what the user is waiting for.
+        await writeNotes(for: state.record.id, fromAccurate: false)
         runAccuratePass(state)
     }
 
@@ -652,13 +797,9 @@ public final class MeetingController {
                 )
                 if !lines.isEmpty { record.accurateLines = lines }
             }
-            if let state = self.live, state.record.id == id {
-                finish(&state.record)
-                try? self.store.save(state.record)
-            } else if var saved = self.store.meetings.first(where: { $0.id == id }) {
-                finish(&saved)
-                try? self.store.save(saved)
-            }
+            self.update(id, finish)
+            // The notes again, on the transcript that heard the meeting better.
+            if transcript != nil { await self.writeNotes(for: id, fromAccurate: true) }
         }
     }
 

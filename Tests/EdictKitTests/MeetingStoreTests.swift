@@ -246,7 +246,16 @@ struct MeetingStoreTests {
 
             Northwind asked for a discount and the team agreed to offer 12%.
 
-            ## Notes
+            ## Decided
+
+            - Offer 12%
+
+            ## After the meeting
+
+            - [ ] Send the quote — Budi
+            - [ ] Book the room
+
+            ## Pointers
 
             ### 00:00–02:00
 
@@ -265,6 +274,56 @@ struct MeetingStoreTests {
 
             [00:05] You: Morning, everyone.
             [00:20] Them: Northwind wants fifteen percent.
+
+            """
+        #expect(md == expected)
+    }
+
+    @Test("Markdown puts the notes first: the overview, each topic under its title and times, then the lists")
+    func markdownNotes() throws {
+        var r = record()
+        r.startedAt = Date(timeIntervalSince1970: 1_796_047_500)
+        r.endedAt = r.startedAt.addingTimeInterval(3_900)
+        r.cards = []
+        r.lines = []
+        r.notes = MeetingNotes(
+            overview: "Contoso and Northwind settled the discount.",
+            topics: [
+                MeetingTopic(title: "Discount", from: 0, to: 754, points: ["Northwind asked for 15%.", "12% was agreed."]),
+                MeetingTopic(title: "", from: 754, to: 1_500, points: ["The pilot starts in March."]),
+            ],
+            decisions: ["Offer 12%"],
+            followUps: [MeetingAction(text: "Send the quote", owner: "Budi")],
+            stage: .closed
+        )
+        let md = MeetingStore.markdown(r, timeZone: TimeZone(identifier: "UTC")!)
+        let expected = """
+            # Contoso weekly
+
+            2026-11-30 14:05 · 1 h 05 min · Zoom
+
+            ## Summary
+
+            Contoso and Northwind settled the discount.
+
+            ## Topics
+
+            ### Discount (00:00–12:34)
+
+            - Northwind asked for 15%.
+            - 12% was agreed.
+
+            ### 12:34–25:00
+
+            - The pilot starts in March.
+
+            ## Decided
+
+            - Offer 12%
+
+            ## After the meeting
+
+            - [ ] Send the quote — Budi
 
             """
         #expect(md == expected)

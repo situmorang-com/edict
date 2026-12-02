@@ -8,45 +8,38 @@ import Testing
 @Suite("Meeting board")
 struct MeetingBoardTests {
 
-    // MARK: - Aggregation
+    // MARK: - The notes' caption
 
-    @Test("decisions are aggregated oldest first, each exact text once")
-    func decisionsDeduplicate() {
-        let cards = [
-            MeetingCard(from: 120, to: 240, decisions: ["B", "A"]),
-            MeetingCard(from: 0, to: 120, decisions: ["A"]),
-            MeetingCard(from: 240, to: 360, decisions: ["a", "B"]),
-        ]
-        // Card order is by time, not by array position; "a" is not "A" — exact text only.
-        #expect(MeetingDigest.decisions(cards) == ["A", "B", "a"])
-    }
-
-    @Test("a repeated to-do is listed once and keeps an owner named later")
-    func actionsDeduplicateAndKeepOwner() {
-        let cards = [
-            MeetingCard(from: 0, to: 60, actions: [MeetingAction(text: "Send the quote")]),
-            MeetingCard(from: 60, to: 120, actions: [
-                MeetingAction(text: "Send the quote", owner: "Budi Santoso"),
-                MeetingAction(text: "Book the room"),
-            ]),
-            MeetingCard(from: 120, to: 180, actions: [MeetingAction(text: "Send the quote", owner: "Someone else")]),
-        ]
-        let actions = MeetingDigest.actions(cards)
-        #expect(actions.map(\.text) == ["Send the quote", "Book the room"])
-        // The first owner named wins; a later, different one does not overwrite it.
-        #expect(actions[0].owner == "Budi Santoso")
-        #expect(actions[1].owner == nil)
-    }
-
-    @Test("the fixture's five cards aggregate to their distinct decisions and to-dos")
+    @Test("the line over the notes says how fresh they are, then what they were written from")
     @MainActor
-    func fixtureAggregate() {
-        let cards = MeetingFixtures.liveEnglish().record.cards
-        let decisions = MeetingDigest.decisions(cards)
-        let actions = MeetingDigest.actions(cards)
-        #expect(decisions.count == Set(cards.flatMap(\.decisions)).count)
-        #expect(actions.count == Set(cards.flatMap(\.actions).map(\.text)).count)
-        #expect(actions.first { $0.text.hasPrefix("Run a trial") }?.owner == "Contoso team")
+    func notesCaption() {
+        let now = Date()
+        var record = MeetingFixtures.liveEnglish(now: now).record
+        record.notes?.updatedAt = now.addingTimeInterval(-82)
+        #expect(MeetingDigest.notesCaption(record, finished: false, now: now) == "Updated 1:22 ago")
+        record.notes?.stage = .closed
+        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Final notes")
+        record.notes?.stage = .accurate
+        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Final notes · from the after-call transcript")
+        // Recorded before notes were kept: the recap is all there is, and is called what it is.
+        record.notes = nil
+        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Summary as recorded")
+        record.summaryUpdatedAt = nil
+        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == nil)
+    }
+
+    @Test("the fixture's notes cover its cards, topic by topic, with the lists merged")
+    @MainActor
+    func fixtureNotes() throws {
+        let record = MeetingFixtures.liveEnglish().record
+        let notes = try #require(record.notes)
+        #expect(notes.topics.first?.from == record.cards.first?.from)
+        #expect(notes.topics.last?.to == record.cards.last?.to)
+        for (a, b) in zip(notes.topics, notes.topics.dropFirst()) { #expect(a.to == b.from) }
+        #expect(notes.topics.allSatisfy { !$0.points.isEmpty && $0.points.count <= MeetingNotesWriter.topicPoints })
+        // The trial migration is on two cards, the second naming who: one line, with the owner.
+        #expect(notes.followUps.filter { $0.text.hasPrefix("Run a trial") }.map(\.owner) == ["Contoso team"])
+        #expect(notes.followUps.count < record.cards.flatMap(\.actions).count)
     }
 
     // MARK: - Formatting
@@ -79,7 +72,7 @@ struct MeetingBoardTests {
     @MainActor
     func placeholderNames() {
         let text = (MeetingFixtures.englishLines + MeetingFixtures.indonesianLines).map(\.text).joined(separator: " ")
-            + MeetingFixtures.englishSummary
+            + MeetingFixtures.englishOverview
         #expect(text.contains("Northwind"))
         #expect(text.contains("Budi Santoso"))
     }
