@@ -225,11 +225,16 @@ public actor MeetingNotesWriter {
 
     /// Pointers for one stretch. `earlier` is every card so far, so nothing is noted twice. Returns
     /// an empty card when the stretch held nothing worth noting — small talk yields nothing.
+    ///
+    /// - Parameter sidesKnown: whether a line's track says whose it is. True on a call, where the
+    ///   microphone is the user and the call's sound is everyone else; false when the whole meeting
+    ///   came in through the microphone, where "You" would be whoever happened to be in the room.
     public func card(
         for lines: [MeetingLine],
         earlier: [MeetingCard],
         title: String,
-        localeIdentifier: String
+        localeIdentifier: String,
+        sidesKnown: Bool = true
     ) async throws -> MeetingCard {
         let spoken = lines.filter { $0.wordCount > 0 }.sorted { $0.start < $1.start }
         guard let first = spoken.first else { throw MeetingNotesFailure.nothingToWrite }
@@ -261,7 +266,9 @@ public actor MeetingNotesWriter {
                 actions: draft.actions.map { MeetingAction(text: $0.task, owner: $0.owner) },
                 source: title + "\n" + source,
                 earlier: earlierItems,
-                said: spoken.map(\.text)
+                said: spoken.map(\.text),
+                discussedLabel: NoteLabels(localeIdentifier: localeIdentifier).discussed,
+                parties: sidesKnown ? spoken.map { MeetingAction.Party(side: $0.speaker, voice: $0.voice == "?" ? nil : $0.voice) } : nil
             )
             firings.merge(vetted.firings, uniquingKeysWith: +)
             let card = MeetingCard(
@@ -381,7 +388,12 @@ public actor MeetingNotesWriter {
             switch verdict.result {
             case .success(let points):
                 finish(.overview, started: started, attempts: attempts, firings: firings, kept: points.count)
-                return MeetingNotes.overview(from: points)
+                // A summary says what happened. A bullet the model worded as a command is marked
+                // for what it is — a task on the list below, or something that was only discussed.
+                let labels = NoteLabels(localeIdentifier: localeIdentifier)
+                return MeetingNotes.overview(from: points.map {
+                    MeetingNotesCheck.labelled($0, discussed: labels.discussed, toDo: labels.toDo, actions: followUps)
+                })
             case .failure(let problem):
                 failure = problem
                 try Task.checkCancellation()
@@ -412,7 +424,7 @@ public actor MeetingNotesWriter {
     /// A stretch the model declines or cannot note is left out; the others still stand. Only a
     /// model that cannot run at all, or a cancellation, stops it.
     public func cards(
-        for lines: [MeetingLine], title: String, localeIdentifier: String,
+        for lines: [MeetingLine], title: String, localeIdentifier: String, sidesKnown: Bool = true,
         progress: @Sendable (Int, Int) -> Void = { _, _ in }
     ) async throws -> [MeetingCard] {
         try requireModel(localeIdentifier)
@@ -422,7 +434,9 @@ public actor MeetingNotesWriter {
             try Task.checkCancellation()
             progress(index, stretches.count)
             do {
-                cards.append(try await card(for: stretch, earlier: cards, title: title, localeIdentifier: localeIdentifier))
+                cards.append(try await card(
+                    for: stretch, earlier: cards, title: title, localeIdentifier: localeIdentifier, sidesKnown: sidesKnown
+                ))
             } catch is CancellationError {
                 throw CancellationError()
             } catch MeetingNotesFailure.modelUnavailable(let why) {
@@ -618,6 +632,8 @@ public actor MeetingNotesWriter {
     /// other language gets the English headings.
     struct NoteLabels {
         var language, meeting, notes, discussed, decided, willDo: String
+        /// What a summary bullet that is one of the action items opens with.
+        var toDo: String { language.hasPrefix("Bahasa") ? "Tindak lanjut" : "To do" }
 
         init(localeIdentifier: String) {
             if Locale(identifier: localeIdentifier).language.languageCode?.identifier == "id" {
@@ -628,10 +644,11 @@ public actor MeetingNotesWriter {
             }
         }
 
-        /// `point` without a leading "Decided:" or "Will do:".
+        /// `point` without a leading "Decided:", "Will do:" or "Discussed:". A topic sits under
+        /// the heading "Discussed" already.
         func unlabelled(_ point: String) -> String {
             let trimmed = point.trimmingCharacters(in: .whitespacesAndNewlines)
-            for label in [decided, willDo] where trimmed.lowercased().hasPrefix(label.lowercased() + ":") {
+            for label in [decided, willDo, discussed] where trimmed.lowercased().hasPrefix(label.lowercased() + ":") {
                 let rest = trimmed.dropFirst(label.count + 1).trimmingCharacters(in: .whitespaces)
                 return rest.prefix(1).uppercased() + rest.dropFirst()
             }

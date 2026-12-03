@@ -388,12 +388,16 @@ public enum MeetingOutline {
     }
 
     /// Tasks with repeats gone. A later mention that names the owner where the first did not gives
-    /// the kept task its owner: the second mention is the one that answered "who".
+    /// the kept task its owner: the second mention is the one that answered "who". The same for
+    /// who took it on, who asked, and the date.
     public static func merged(_ actions: [MeetingAction]) -> [MeetingAction] {
         var out: [MeetingAction] = []
         for action in actions {
             if let at = out.firstIndex(where: { same($0.text, action.text) }) {
                 if out[at].owner == nil, let owner = action.owner { out[at].owner = owner }
+                if out[at].by == nil, let by = action.by { out[at].by = by }
+                if out[at].askedBy == nil, let askedBy = action.askedBy { out[at].askedBy = askedBy }
+                if out[at].due == nil, let due = action.due { out[at].due = due }
             } else {
                 out.append(action)
             }

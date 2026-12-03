@@ -240,20 +240,22 @@ struct MeetingStoreTests {
         let expected = """
             # Contoso weekly
 
-            2026-11-30 14:05 · 1 h 05 min · Zoom
+            - **Date:** Monday 30 November 2026
+            - **Time:** 14:05–15:10 (1 h 05 min)
+            - **Held on:** Zoom
 
             ## Summary
 
             - Northwind asked for a discount and the team agreed to offer 12%.
 
-            ## Decided
+            ## Decisions
 
-            - Offer 12%
+            1. Offer 12%
 
-            ## After the meeting
+            ## Action items
 
             - [ ] Send the quote — Budi
-            - [ ] Book the room
+            - [ ] Book the room — Owner not named
 
             ## Pointers
 
@@ -261,14 +263,14 @@ struct MeetingStoreTests {
 
             - Northwind wants 15% off
 
-            **Decided**
+            **Decisions**
 
             - Offer 12%
 
-            **To do**
+            **Action items**
 
-            - [ ] Send the quote — Budi
-            - [ ] Book the room
+            - Send the quote — Budi
+            - Book the room — Owner not named
 
             ## Transcript
 
@@ -279,7 +281,7 @@ struct MeetingStoreTests {
         #expect(md == expected)
     }
 
-    @Test("Markdown puts the notes first: the overview, each topic under its title and times, then the lists")
+    @Test("Markdown is laid out as minutes: header facts, summary, decisions, action items, then the discussion")
     func markdownNotes() throws {
         var r = record()
         r.startedAt = Date(timeIntervalSince1970: 1_796_047_500)
@@ -293,21 +295,39 @@ struct MeetingStoreTests {
                 MeetingTopic(title: "", from: 754, to: 1_500, points: ["The pilot starts in March."]),
             ],
             decisions: ["Offer 12%"],
-            followUps: [MeetingAction(text: "Send the quote", owner: "Budi")],
+            followUps: [
+                MeetingAction(text: "Send the quote", owner: "Budi", due: "by Thursday"),
+                MeetingAction(text: "Confirm the venue", by: .init(side: .me), due: "this week"),
+                MeetingAction(text: "Share the price list", askedBy: .init(side: .others)),
+            ],
             stage: .closed
         )
         let md = MeetingStore.markdown(r, timeZone: TimeZone(identifier: "UTC")!)
         let expected = """
             # Contoso weekly
 
-            2026-11-30 14:05 · 1 h 05 min · Zoom
+            - **Date:** Monday 30 November 2026
+            - **Time:** 14:05–15:10 (1 h 05 min)
+            - **Held on:** Zoom
+
+            Notes written on this Mac from the live transcript.
 
             ## Summary
 
             - Contoso and Northwind settled the discount.
             - The pilot starts in March.
 
-            ## Topics
+            ## Decisions
+
+            1. Offer 12%
+
+            ## Action items
+
+            - [ ] Send the quote — Budi · due Thu 3 Dec
+            - [ ] Confirm the venue — You · due this week
+            - [ ] Share the price list — Asked by Them
+
+            ## Discussed
 
             ### Discount (00:00–12:34)
 
@@ -317,14 +337,6 @@ struct MeetingStoreTests {
             ### 12:34–25:00
 
             - The pilot starts in March.
-
-            ## Decided
-
-            - Offer 12%
-
-            ## After the meeting
-
-            - [ ] Send the quote — Budi
 
             """
         #expect(md == expected)
@@ -374,7 +386,7 @@ struct MeetingStoreTests {
     func markdownBare() {
         let r = MeetingRecord(title: "  ", app: .teams, startedAt: Date(timeIntervalSince1970: 1_796_047_500), localeIdentifier: "id-ID")
         let md = MeetingStore.markdown(r, timeZone: TimeZone(identifier: "UTC")!)
-        #expect(md == "# Microsoft Teams\n\n2026-11-30 14:05 · in progress · Microsoft Teams\n")
+        #expect(md == "# Microsoft Teams\n\n- **Date:** Monday 30 November 2026\n- **Time:** 14:05, in progress\n- **Held on:** Microsoft Teams\n")
     }
 
     @Test("Durations read as minutes, then hours and minutes")

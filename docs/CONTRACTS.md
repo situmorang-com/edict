@@ -519,7 +519,7 @@ from `Engine/`. Four rules hold:
 - Notes are built in three steps and each has one owner. A **card** reads a stretch of transcript; a
   **topic** reads the cards of one subject; the **overview** reads the topics. Nothing later than a
   card reads the transcript, so a two-hour call never has to fit in one request.
-- A task is listed under "After the meeting" only when the sentence it came from takes it on, and a
+- A task is listed under "Action items" only when the sentence it came from takes it on, and a
   decision only when the sentence agrees to it (`MeetingNotesCheck.taken`, `isAgreed`). An item that
   fails is moved to the card's points, never dropped. The model is asked for both lists and never
   trusted with either — RECON, "Meeting notes by topic", has what asking it to choose measured.
@@ -528,6 +528,28 @@ from `Engine/`. Four rules hold:
 - `MeetingNotes.overview` holds the key points, one to a line (2026-12-03). Nothing splits it by
   hand: `highlights` is the list a reader is shown — and reads an older prose overview as its
   sentences — and `overviewLine` is the one line `MeetingRecord.summary` mirrors.
+
+**Minutes** (2026-12-03). `skills/meeting-minutes/SKILL.md` is the standard the notes follow: the
+sections and their order, and what a summary bullet, a decision and an action item are. It is
+written for any agent that writes minutes, and Edict is one implementation of it.
+`Data/MeetingMinutes.swift` and `Data/MeetingDue.swift` are **data** and pure. Five rules hold:
+
+- **One layout, said once.** The headings, their order and what an empty section says come from
+  `MeetingMinutes`; the board, the read-out and the Markdown file take them from there. Summary,
+  then Decisions, then Action items, then Discussed. Decisions and Action items are shown even
+  when empty.
+- **An action item's owner is as said.** `owner` is a name that was spoken. `by` is whoever said
+  they would do it and `askedBy` whoever asked for it, both read from the track the sentence was
+  on, and only when `MeetingRecord.sidesKnown`. Who was asked is never written. `MeetingAction.detail`
+  is the one place that words it, including "Owner not named".
+- **A due date is the words that were used.** `MeetingAction.due` stores them; `MeetingDue` finds
+  them in the sentence that took the task on and resolves a day against the meeting's date when it
+  is shown. The model is never asked for a date.
+- **A command in the summary is labelled in code**, as "To do:" when it is one of the action items
+  and "Discussed:" otherwise (`MeetingNotesCheck.labelled`). The model is not asked to restate it:
+  RECON, "Minutes", has what that produced.
+- **The standard and the code change together.** A definition edited in the skill and not in
+  `MeetingNotesCheck`, or the other way round, is a bug in whichever was left.
 
 **Capture and the after-call pass** (2026-12-03). `Engine/ChannelFold.swift` is **engine**. Four
 rules, each bought with a lost recording (RECON, "The microphone during a call that uses voice

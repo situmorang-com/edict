@@ -337,7 +337,7 @@ public enum MeetingFixtures {
                 from: at(4, 58), to: at(6, 40),
                 points: ["The twenty extra licences are not in the original quote; they are a change request."],
                 decisions: ["The extra licences go to the steering committee as a change request."],
-                actions: [MeetingAction(text: "Send the revised quote by Thursday", owner: "You")],
+                actions: [MeetingAction(text: "Send the revised quote by Thursday", by: .init(side: .me), due: "by Thursday")],
                 createdAt: start.addingTimeInterval(at(6, 44))
             ),
             MeetingCard(
@@ -347,8 +347,8 @@ public enum MeetingFixtures {
                     "Contoso recommends migrating the last three years and archiving the rest.",
                 ],
                 actions: [
-                    MeetingAction(text: "Ask Legal to sign off on archiving", owner: "Budi Santoso"),
-                    MeetingAction(text: "Run a trial migration on a copy of the data"),
+                    MeetingAction(text: "Ask Legal to sign off on archiving", owner: "Budi Santoso", due: "this week"),
+                    MeetingAction(text: "Run a trial migration on a copy of the data", by: .init(side: .others)),
                 ],
                 createdAt: start.addingTimeInterval(at(9, 19))
             ),
@@ -363,10 +363,10 @@ public enum MeetingFixtures {
                     "Northwind sends the go-live announcement from its head office.",
                 ],
                 actions: [
-                    MeetingAction(text: "Draft the go-live announcement for store managers", owner: "You"),
+                    MeetingAction(text: "Draft the go-live announcement for store managers", by: .init(side: .me)),
                     // Repeated on purpose, with the owner the first mention lacked: the aggregate
                     // keeps one line and takes the owner.
-                    MeetingAction(text: "Run a trial migration on a copy of the data", owner: "Contoso team"),
+                    MeetingAction(text: "Run a trial migration on a copy of the data", askedBy: .init(side: .others)),
                 ],
                 createdAt: start.addingTimeInterval(at(12, 34))
             ),
@@ -456,7 +456,7 @@ public enum MeetingFixtures {
         MeetingCard(
             from: 330, to: 590,
             points: ["Lisensi tambahan belum termasuk dalam penawaran awal."],
-            actions: [MeetingAction(text: "Kirim penawaran revisi paling lambat Kamis", owner: "Anda")]
+            actions: [MeetingAction(text: "Kirim penawaran revisi paling lambat Kamis", by: .init(side: .me), due: "paling lambat Kamis")]
         ),
     ]
 }

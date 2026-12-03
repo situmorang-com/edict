@@ -478,7 +478,7 @@ enum MeetingDigest {
         case .closed: return "Final notes"
         case .live: return "Notes as the meeting ended"
         // Recorded before notes were kept: all there is is the recap.
-        case nil: return record.summaryUpdatedAt == nil ? nil : "Summary as recorded"
+        case nil: return record.summaryUpdatedAt == nil ? nil : "Notes as recorded"
         }
     }
 
@@ -1122,7 +1122,7 @@ private struct PointersColumn: View {
                                 // a stack of notes with the latest on top.
                                 ForEach(Array(cards.enumerated()), id: \.element.id) { offset, card in
                                     if offset > 0 { SeamDivider(.horizontal) }
-                                    MeetingCardView(card: card, number: cards.count - offset)
+                                    MeetingCardView(card: card, number: cards.count - offset, record: state.record)
                                 }
                             }
                         }
@@ -1192,6 +1192,7 @@ private struct PointersColumn: View {
 private struct MeetingCardView: View {
     let card: MeetingCard
     let number: Int
+    let record: MeetingRecord
 
     var body: some View {
         VStack(alignment: .leading, spacing: D.space.sm) {
@@ -1203,13 +1204,13 @@ private struct MeetingCardView: View {
                 SilkscreenLabel("No. \(number)", weight: .tiny)
             }
             if !card.points.isEmpty {
-                MeetingBullets(items: card.points.map { .init(text: $0, owner: nil) })
+                MeetingBullets(items: card.points)
             }
             if !card.decisions.isEmpty {
-                MeetingListSection(heading: "Decided", items: card.decisions.map { .init(text: $0, owner: nil) })
+                MeetingListSection(heading: MeetingMinutes.decisions, items: card.decisions)
             }
             if !card.actions.isEmpty {
-                MeetingListSection(heading: "To do", items: card.actions)
+                MeetingActionSection(items: card.actions, record: record)
             }
         }
         .padding(.horizontal, D.space.rowInset)
@@ -1219,46 +1220,92 @@ private struct MeetingCardView: View {
     }
 }
 
-/// A silkscreened heading over a bullet list.
+/// A silkscreened heading over a bullet list. With `whenEmpty`, a section that holds nothing says
+/// so in that sentence instead of disappearing: minutes that list no decisions are read as "none
+/// were made", and a missing heading as "the notes forgot".
 private struct MeetingListSection: View {
     let heading: String
-    let items: [MeetingAction]
+    let items: [String]
+    var whenEmpty: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: D.space.xxs) {
             SilkscreenLabel(heading, weight: .tiny)
-            MeetingBullets(items: items)
+            if items.isEmpty, let whenEmpty {
+                MeetingNoneLine(text: whenEmpty)
+            } else {
+                MeetingBullets(items: items)
+            }
         }
     }
 }
 
-/// Bullets with a hanging indent. An owner, when the transcript named one, follows in secondary ink.
-private struct MeetingBullets: View {
+/// The action items: each task, and under it who it belongs to and when it is due.
+private struct MeetingActionSection: View {
     let items: [MeetingAction]
+    let record: MeetingRecord
+    var whenEmpty: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: D.space.xxs) {
+            SilkscreenLabel(MeetingMinutes.actionItems, weight: .tiny)
+            if items.isEmpty, let whenEmpty {
+                MeetingNoneLine(text: whenEmpty)
+            } else {
+                MeetingBullets(
+                    items: items.map(\.text),
+                    details: items.map { $0.detail(names: record.speakerNames, meetingDate: record.startedAt) }
+                )
+            }
+        }
+    }
+}
+
+/// "None recorded.", in the ink of a caption.
+private struct MeetingNoneLine: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .typeStyle(D.type.body)
+            .foregroundStyle(D.color.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Bullets with a hanging indent. With `details`, each has a second line in secondary ink — an
+/// action item's owner and date.
+private struct MeetingBullets: View {
+    let items: [String]
+    var details: [String]?
     var style: D.TypeStyle = D.type.body
     var spacing: CGFloat = D.space.xxs
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                 HStack(alignment: .firstTextBaseline, spacing: D.space.xs) {
                     Text("•")
                         .typeStyle(style)
                         .foregroundStyle(D.color.textSecondary)
-                    line(item)
-                        .typeStyle(style)
-                        .foregroundStyle(D.color.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(item)
+                            .typeStyle(style)
+                            .foregroundStyle(D.color.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                        if let details, index < details.count {
+                            Text(details[index])
+                                .typeStyle(D.type.caption)
+                                .foregroundStyle(D.color.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
             }
         }
-    }
-
-    private func line(_ item: MeetingAction) -> Text {
-        guard let owner = item.owner else { return Text(item.text) }
-        return Text("\(item.text) \(Text("— \(owner)").foregroundStyle(D.color.textSecondary))")
     }
 }
 
@@ -1302,25 +1349,26 @@ private struct SoFarColumn: View {
                     SilkscreenLabel(line, weight: .tiny)
                 }
             }
+            // The order of minutes (`skills/meeting-minutes`): what came of the meeting first —
+            // summary, decisions, action items — and the discussion they came out of after.
             if !notes.highlights.isEmpty {
-                // The key points: the same bullets as everywhere on the board, a size up.
-                MeetingBullets(
-                    items: notes.highlights.map { .init(text: $0, owner: nil) },
-                    style: MeetingBoardMetrics.summaryType,
-                    spacing: D.space.xs
-                )
+                VStack(alignment: .leading, spacing: D.space.xs) {
+                    SilkscreenLabel(MeetingMinutes.summary, weight: .tiny)
+                    // The same bullets as everywhere on the board, a size up.
+                    MeetingBullets(items: notes.highlights, style: MeetingBoardMetrics.summaryType, spacing: D.space.xs)
+                }
+            }
+            SeamDivider(.horizontal)
+            MeetingListSection(heading: MeetingMinutes.decisions, items: notes.decisions, whenEmpty: none)
+            SeamDivider(.horizontal)
+            MeetingActionSection(items: notes.followUps, record: state.record, whenEmpty: none)
+            if !notes.topics.isEmpty {
+                SeamDivider(.horizontal)
+                SilkscreenLabel(MeetingMinutes.discussed, weight: .tiny)
             }
             ForEach(Array(notes.topics.enumerated()), id: \.element.id) { offset, topic in
-                SeamDivider(.horizontal)
+                if offset > 0 { SeamDivider(.horizontal) }
                 MeetingTopicView(topic: topic, isOpen: notes.stage == .live && state.phase.isLive && offset == notes.topics.count - 1)
-            }
-            if !notes.decisions.isEmpty {
-                SeamDivider(.horizontal)
-                MeetingListSection(heading: "Decided", items: notes.decisions.map { .init(text: $0, owner: nil) })
-            }
-            if !notes.followUps.isEmpty {
-                SeamDivider(.horizontal)
-                MeetingListSection(heading: "After the meeting", items: notes.followUps)
             }
         }
         .padding(.horizontal, D.space.rowInset)
@@ -1329,6 +1377,8 @@ private struct SoFarColumn: View {
     }
 
     private var notes: MeetingNotes { state.record.shownNotes }
+
+    private var none: String { MeetingMinutes.none(finished: state.phase == .finished) }
 }
 
 /// One topic: its title, when it was discussed, and what mattered in it. A topic the model gave no
@@ -1356,7 +1406,7 @@ private struct MeetingTopicView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            MeetingBullets(items: topic.points.map { .init(text: $0, owner: nil) })
+            MeetingBullets(items: topic.points)
         }
     }
 
@@ -1448,23 +1498,28 @@ private struct MeetingReadOut: View {
                     }
                 }
             }
+            // The same order as the notes column. Read aloud, an action item is its task and
+            // then whose it is: "Send the revised quote — You, due Thu 4 Dec".
+            if !notes.decisions.isEmpty {
+                section(MeetingMinutes.decisions, items: notes.decisions)
+            }
+            if !notes.followUps.isEmpty {
+                section(MeetingMinutes.actionItems, items: notes.followUps.map { action in
+                    "\(action.text) — " + action.detail(names: state.record.speakerNames, meetingDate: state.record.startedAt)
+                        .replacingOccurrences(of: " · ", with: ", ")
+                })
+            }
             ForEach(notes.topics) { topic in
                 section(
                     topic.title.isEmpty ? "\(MeetingDigest.clock(topic.from))–\(MeetingDigest.clock(topic.to))" : topic.title,
-                    items: topic.points.map { .init(text: $0, owner: nil) }
+                    items: topic.points
                 )
-            }
-            if !notes.decisions.isEmpty {
-                section("Decided", items: notes.decisions.map { .init(text: $0, owner: nil) })
-            }
-            if !notes.followUps.isEmpty {
-                section("After the meeting", items: notes.followUps)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func section(_ heading: String, items: [MeetingAction]) -> some View {
+    private func section(_ heading: String, items: [String]) -> some View {
         VStack(alignment: .leading, spacing: D.space.sm) {
             Text(heading)
                 .typeStyle(MeetingBoardMetrics.readOutHeading)
@@ -1475,7 +1530,7 @@ private struct MeetingReadOut: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: D.space.md) {
                         Text("•")
-                        Text(item.owner.map { "\(item.text) — \($0)" } ?? item.text)
+                        Text(item)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }

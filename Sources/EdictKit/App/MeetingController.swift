@@ -439,7 +439,8 @@ public final class MeetingController {
         let locale = state.record.localeIdentifier
         do {
             var card = try await writer.card(
-                for: batch, earlier: state.record.cards, title: Self.notesTitle(state.record), localeIdentifier: locale
+                for: batch, earlier: state.record.cards, title: Self.notesTitle(state.record), localeIdentifier: locale,
+                sidesKnown: state.record.sidesKnown
             )
             // The card always covers its whole batch, empty or not, so small talk is not re-sent.
             card.from = batch.first?.start ?? covered
@@ -568,7 +569,7 @@ public final class MeetingController {
                 lines = MeetingOutline.noteLines(accurate)
                 let stretches = MeetingOutline.noteStretches(accurate).count
                 let total = stretches + MeetingOutline.topicCount(cards: stretches, duration: duration) + 1
-                cards = try await writer.cards(for: accurate, title: title, localeIdentifier: locale) { done, _ in
+                cards = try await writer.cards(for: accurate, title: title, localeIdentifier: locale, sidesKnown: record.accurateSidesKnown) { done, _ in
                     Task { @MainActor in status(.finalising(done: done, of: total)) }
                 }
                 stage = .accurate

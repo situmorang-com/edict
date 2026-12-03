@@ -509,7 +509,9 @@ struct MeetingNotesCheckTests {
             ],
             source: lines.joined(separator: "\n"), earlier: [], said: lines
         )
-        #expect(vetted.actions == [MeetingAction(text: "Send the Indonesia rate card by Friday", owner: "Budi Santoso")])
+        // The day comes from the sentence that took it on; nobody is given as having taken it on,
+        // because this call was not told who said which line.
+        #expect(vetted.actions == [MeetingAction(text: "Send the Indonesia rate card by Friday", owner: "Budi Santoso", due: "by Friday")])
         #expect(vetted.decisions.isEmpty)
         #expect(vetted.points == [
             "The budget is sized with pre-approved rates.",

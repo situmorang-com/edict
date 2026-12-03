@@ -9,6 +9,10 @@ section before changing any of those, and add what you measure to it.
 `docs/CONTRACTS.md` holds the layer boundaries and who owns which file. Read it before adding a type
 or moving one.
 
+`skills/meeting-minutes/SKILL.md` is the standard the meeting notes follow: what a summary bullet,
+a decision and an action item are, and the order they come in. Read it before changing what the
+notes hold or how they are worded, and change it in the same commit as the code that enforces it.
+
 ## Measure, then claim
 
 A number in prose is a claim, and this project has had to retract several. Derive counts and sizes

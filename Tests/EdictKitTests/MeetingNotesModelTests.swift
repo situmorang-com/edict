@@ -352,7 +352,15 @@ struct MeetingNotesCorpusTests {
         var lines = record.lines
         var stage = MeetingNotes.Stage.closed
         let started = Date()
-        if let accurate = record.accurateLines, !accurate.isEmpty {
+        if let saved = ProcessInfo.processInfo.environment["EDICT_NOTES_CARDS"] {
+            // Cards dumped by an earlier run: the closing pass alone, for measuring a change to
+            // the topics or the summary without reading the transcript again.
+            cards = try JSONDecoder().decode([MeetingCard].self, from: Data(contentsOf: URL(fileURLWithPath: saved)))
+            if let accurate = record.accurateLines, !accurate.isEmpty {
+                lines = MeetingOutline.noteLines(accurate)
+                stage = .accurate
+            }
+        } else if let accurate = record.accurateLines, !accurate.isEmpty {
             lines = MeetingOutline.noteLines(accurate)
             // The writer's own loop, opened up so each card's report can be counted.
             cards = []
@@ -360,7 +368,9 @@ struct MeetingNotesCorpusTests {
             var emptyWords: [Int] = []
             for stretch in MeetingOutline.noteStretches(accurate) {
                 do {
-                    let card = try await writer.card(for: stretch, earlier: cards, title: "", localeIdentifier: locale)
+                    let card = try await writer.card(
+                        for: stretch, earlier: cards, title: "", localeIdentifier: locale, sidesKnown: record.accurateSidesKnown
+                    )
                     cards.append(card)
                     let report = await writer.lastReport
                     for (firing, count) in report?.firings ?? [:] { why[(card.isEmpty ? "empty." : "kept.") + firing.rawValue, default: 0] += count }
@@ -388,8 +398,15 @@ struct MeetingNotesCorpusTests {
         let withNotes = cards.filter { !$0.isEmpty }
         print("NOTES \(Int(duration / 60)) min, stage \(stage.rawValue): \(cards.count) cards (\(withNotes.count) with notes) in \(String(format: "%.0f", carded)) s, "
             + "notes in \(String(format: "%.0f", total - carded)) s")
-        print("NOTES cards hold \(withNotes.flatMap(\.points).count) points, \(withNotes.flatMap(\.decisions).count) decisions, \(withNotes.flatMap(\.actions).count) tasks "
-            + "(\(withNotes.flatMap(\.actions).filter { $0.owner != nil }.count) with an owner)")
+        let tasks = withNotes.flatMap(\.actions)
+        print("NOTES cards hold \(withNotes.flatMap(\.points).count) points, \(withNotes.flatMap(\.decisions).count) decisions, \(tasks.count) tasks "
+            + "(\(tasks.filter { $0.owner != nil }.count) with a named owner, \(tasks.filter { $0.by != nil }.count) taken on by a speaker, "
+            + "\(tasks.filter { $0.askedBy != nil }.count) asked for, \(tasks.filter { $0.due != nil }.count) with a date)")
+        print("NOTES sides known: live \(record.sidesKnown), after the call \(record.accurateSidesKnown)")
+        let open = notes.followUps.filter { $0.ownerLabel() == nil && $0.askedBy == nil }.count
+        print("NOTES action items \(notes.followUps.count): \(open) with nobody named, \(notes.followUps.filter { $0.due != nil }.count) with a date; "
+            + "summary bullets \(notes.highlights.count), marked as only discussed or to do \(notes.highlights.filter { $0.contains(": ") }.count), "
+            + "still worded as commands \(notes.highlights.filter(MeetingNotesCheck.isInstruction).count)")
         print("NOTES topics \(notes.topics.count): points in each \(notes.topics.map(\.points.count)), words in each title \(notes.topics.map { $0.title.split(separator: " ").count }), "
             + "minutes each \(notes.topics.map { Int(($0.to - $0.from) / 60) })")
         print("NOTES decided \(notes.decisions.count), after the meeting \(notes.followUps.count), overview \(CleanUpCheck.words(in: notes.overview).count) words")

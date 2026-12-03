@@ -23,7 +23,7 @@ struct MeetingBoardTests {
         #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Final notes · from the after-call transcript")
         // Recorded before notes were kept: the recap is all there is, and is called what it is.
         record.notes = nil
-        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Summary as recorded")
+        #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == "Notes as recorded")
         record.summaryUpdatedAt = nil
         #expect(MeetingDigest.notesCaption(record, finished: true, now: now) == nil)
     }
@@ -37,8 +37,11 @@ struct MeetingBoardTests {
         #expect(notes.topics.last?.to == record.cards.last?.to)
         for (a, b) in zip(notes.topics, notes.topics.dropFirst()) { #expect(a.to == b.from) }
         #expect(notes.topics.allSatisfy { !$0.points.isEmpty && $0.points.count <= MeetingNotesWriter.topicPoints })
-        // The trial migration is on two cards, the second naming who: one line, with the owner.
-        #expect(notes.followUps.filter { $0.text.hasPrefix("Run a trial") }.map(\.owner) == ["Contoso team"])
+        // The trial migration is on two cards — offered on one, asked for on the other: one line,
+        // holding both.
+        let trial = notes.followUps.filter { $0.text.hasPrefix("Run a trial") }
+        #expect(trial.map(\.by?.side) == [.others])
+        #expect(trial.map(\.askedBy?.side) == [.others])
         #expect(notes.followUps.count < record.cards.flatMap(\.actions).count)
     }
 

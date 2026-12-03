@@ -280,48 +280,58 @@ public final class MeetingStore {
         return name + ".md"
     }
 
-    /// The meeting as Markdown for DOWNLOAD MARKDOWN: title, date, duration, the notes (overview,
-    /// topics, decisions, what is to do as tasks), the pointers they were written from, then the
-    /// transcript as `[mm:ss] You: …`.
+    /// The meeting as Markdown for DOWNLOAD MARKDOWN, laid out as minutes (`skills/meeting-minutes`):
+    /// the header facts, then summary, decisions and action items — each present even when empty —
+    /// then the discussion by topic, the pointers the notes were written from, and the transcript
+    /// as `[mm:ss] You: …`.
     nonisolated public static func markdown(_ record: MeetingRecord) -> String {
         markdown(record, timeZone: .current)
     }
 
     nonisolated static func markdown(_ record: MeetingRecord, timeZone: TimeZone) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        func format(_ pattern: String, _ date: Date) -> String {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = timeZone
+            formatter.dateFormat = pattern
+            return formatter.string(from: date)
+        }
 
         let title = record.title.trimmingCharacters(in: .whitespacesAndNewlines)
         var out = "# \(title.isEmpty ? record.app.displayName : title)\n\n"
-        var facts = [formatter.string(from: record.startedAt)]
-        facts.append(record.duration.map(durationText) ?? "in progress")
-        facts.append(record.app.displayName)
-        out += facts.joined(separator: " · ") + "\n"
+        out += "- **Date:** \(format("EEEE d MMMM yyyy", record.startedAt))\n"
+        if let ended = record.endedAt, let duration = record.duration {
+            out += "- **Time:** \(format("HH:mm", record.startedAt))–\(format("HH:mm", ended)) (\(durationText(duration)))\n"
+        } else {
+            out += "- **Time:** \(format("HH:mm", record.startedAt)), in progress\n"
+        }
+        out += "- **Held on:** \(record.app.displayName)\n"
+        let present = MeetingMinutes.present(record)
+        if !present.isEmpty { out += "- **Present:** \(present.joined(separator: ", "))\n" }
+        var remarks: [String] = []
+        if let basis = MeetingMinutes.basis(record) { remarks.append(basis) }
+        // Minutes say what they could not hear. Notes from one side of a call read as the whole of it.
+        if record.mySideMissing { remarks.append("Only the other side of the call was recorded.") }
+        if !remarks.isEmpty { out += "\n" + remarks.joined(separator: " ") + "\n" }
 
-        // The notes first, in the order a reader wants them: what it was about, the topics, what
-        // was decided, what is to do. The pointers follow as the record they were written from.
+        // What came of the meeting first, then the discussion it came out of.
         let notes = record.shownNotes
-        if !notes.highlights.isEmpty {
-            out += "\n## Summary\n\n" + notes.highlights.map { "- \($0)\n" }.joined()
-        }
-        if !notes.topics.isEmpty {
-            out += "\n## Topics\n"
-            for topic in notes.topics {
-                let times = "\(MeetingClock.string(topic.from))–\(MeetingClock.string(topic.to))"
-                out += "\n### " + (topic.title.isEmpty ? times : "\(topic.title) (\(times))") + "\n\n"
-                for point in topic.points { out += "- \(point)\n" }
+        let none = MeetingMinutes.none(finished: record.endedAt != nil) + "\n"
+        if !notes.isEmpty {
+            if !notes.highlights.isEmpty {
+                out += "\n## \(MeetingMinutes.summary)\n\n" + notes.highlights.map { "- \($0)\n" }.joined()
             }
-        }
-        if !notes.decisions.isEmpty {
-            out += "\n## Decided\n\n"
-            for decision in notes.decisions { out += "- \(decision)\n" }
-        }
-        if !notes.followUps.isEmpty {
-            out += "\n## After the meeting\n\n"
-            for action in notes.followUps {
-                out += "- [ ] \(action.text)" + (action.owner.map { " — \($0)" } ?? "") + "\n"
+            out += "\n## \(MeetingMinutes.decisions)\n\n"
+            out += notes.decisions.isEmpty ? none : notes.decisions.enumerated().map { "\($0.offset + 1). \($0.element)\n" }.joined()
+            out += "\n## \(MeetingMinutes.actionItems)\n\n"
+            out += notes.followUps.isEmpty ? none : notes.followUps.map { taskLine($0, in: record, timeZone: timeZone) }.joined()
+            if !notes.topics.isEmpty {
+                out += "\n## \(MeetingMinutes.discussed)\n"
+                for topic in notes.topics {
+                    let times = "\(MeetingClock.string(topic.from))–\(MeetingClock.string(topic.to))"
+                    out += "\n### " + (topic.title.isEmpty ? times : "\(topic.title) (\(times))") + "\n\n"
+                    for point in topic.points { out += "- \(point)\n" }
+                }
             }
         }
 
@@ -332,13 +342,14 @@ public final class MeetingStore {
                 out += "\n### \(MeetingClock.string(card.from))–\(MeetingClock.string(card.to))\n\n"
                 for point in card.points { out += "- \(point)\n" }
                 if !card.decisions.isEmpty {
-                    out += "\n**Decided**\n\n"
+                    out += "\n**\(MeetingMinutes.decisions)**\n\n"
                     for decision in card.decisions { out += "- \(decision)\n" }
                 }
                 if !card.actions.isEmpty {
-                    out += "\n**To do**\n\n"
+                    out += "\n**\(MeetingMinutes.actionItems)**\n\n"
+                    // No checkbox here: a task belongs on one list, and the one above is it.
                     for action in card.actions {
-                        out += "- [ ] \(action.text)" + (action.owner.map { " — \($0)" } ?? "") + "\n"
+                        out += "- \(action.text) — \(action.detail(names: record.speakerNames, meetingDate: record.startedAt, timeZone: timeZone))\n"
                     }
                 }
             }
@@ -358,6 +369,11 @@ public final class MeetingStore {
             }
         }
         return out
+    }
+
+    /// An action item as a task-list line: the task, then whose it is and when it is due.
+    nonisolated static func taskLine(_ action: MeetingAction, in record: MeetingRecord, timeZone: TimeZone) -> String {
+        "- [ ] \(action.text) — \(action.detail(names: record.speakerNames, meetingDate: record.startedAt, timeZone: timeZone))\n"
     }
 
     /// "42 min", "1 h 05 min", or "under a minute".

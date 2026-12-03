@@ -1650,7 +1650,8 @@ task must not lend it an "I will": only the sentence itself and a short reply af
 - Topic boundaries against a person's judgement, on any meeting.
 - A real task said impersonally ("Then send us a revised quote", no time) is demoted to a point. So
   the "after the meeting" list errs towards missing a task rather than inventing one.
-- Tasks the user took on are not marked as the user's own.
+- Tasks the user took on are not marked as the user's own. (Since 2026-12-03 they are, where the
+  tracks can be believed: "Minutes: the layout, and whose an action item is".)
 - The model still writes around names at times ("a specific person"), and the closed overview once
   presented a rule as a task; the overview is checked for figures, not for that.
 - The live build-up, the closing pass at Stop, the rewrite after the Whisper pass and the "Rewrite
@@ -1703,6 +1704,103 @@ points, 8 topics, 3 decided, 19 after the meeting (17 before the new cues; 2 wit
 points in 62 words, 0 of 70 written items with an unsupported figure; 160 s for the cards and 22 s
 for the notes. On the synthetic briefing the key points were five true statements of the programme
 and its two noted tasks; the build-up of 8 cards took 38.7 s, its slowest step 5.3 s.
+
+### Minutes: the layout, and whose an action item is (2026-12-03)
+
+The user asked what minutes normally hold, and for the notes to hold that: a bullet summary,
+decisions and action items, each defined once so they are written the same way every time. The
+definitions are in `skills/meeting-minutes/SKILL.md`, with what was read for them in `SOURCES.md`
+beside it: six sources on formal minute taking, the notes sections of seven products, and two
+accounts of where generated notes go wrong. The notes are now laid out in that order — Summary,
+Decisions, Action items, Discussed — on the board, in the read-out and in the Markdown file, and
+an action item carries its owner and its date.
+
+**Whose it is.** An action item already had a named owner when a name was said, which was rare: 2
+of 19 on the two-hour call. Now the speaker of "I'll …" is recorded as having taken it on and the
+speaker of "can you …?" as having asked, from the track the sentence was on. Who was *asked* is
+not written, because on a call of three the words do not say.
+
+The first run showed why the track cannot simply be believed. On the two-hour call 14 of the 19
+action items came back as taken on by the user. Read, they were the presenter's promises. That
+call was recorded on the speakers before the echo filter existed: its microphone track holds
+16,749 words against the call's 17,366, and the after-call pass had given all five voices to the
+user. So two tests now stand in front of any "You" or "Them":
+
+- `MeetingRecord.sidesKnown`: the call was heard, and at most 0.2 of the microphone's lines are
+  echo of it by `MeetingEcho`'s own rule.
+- `MeetingRecord.accurateSidesKnown`: the same, and the user's share of the words after the call
+  is within 0.25 of what it was live.
+
+Both thresholds are guesses set against that one recording. With them the two-hour call reports
+its sides as not known, live and after the call, and 17 of its 19 action items say "Owner not
+named". The nine-minute call, where only the other side was recorded, reports them as known: one
+action item is shown as theirs and one as asked for by them.
+
+**When it is due.** `MeetingDue` reads the time out of the sentence that took the task on and
+turns a weekday, "tomorrow" or "besok" into a date against the meeting's own. The model is not
+asked. Neither real call had a task with a time said, so this rests on unit tests: 10 sentences
+for finding it, 16 phrases for the date.
+
+**A summary bullet that is a command.** On the nine-minute call all five bullets opened with a
+verb of command, so the summary read as a to-do list. Six ways of getting the model to state
+them instead, each run once on that call's cards:
+
+| What was changed | What came back |
+|---|---|
+| Retry: "… beginning with who or what it is about" | Five bullets beginning "Who asked to …", "Who offered to …" |
+| Retry: "… in the passive voice, the way minutes are written" | "The … to be requested.", five times over |
+| Retry: "State each point as a full sentence that says what was said or settled" | 4 of 5 still commands |
+| Retry: "… written in the past tense except for tasks" | 4 of 5 still commands |
+| Retry: "Rewrite each point as a complete sentence with a subject and a verb" | "The team must …": a subject and a duty nobody stated |
+| Decisions guide: "… each as a full sentence saying what was agreed" | "It is agreed to …" for things nobody agreed, which then reached the summary as "Agreement to …" |
+
+None was kept. What is kept is in code, after the model has answered
+(`MeetingNotesCheck.labelled`): a bullet that is a command and matches an action item opens with
+"To do:", any other command with "Discussed:". A card marks a demoted decision or task the same
+way. The topic writer was measured dropping that mark and restoring the command, so a topic's
+points have it stripped: they sit under the heading "Discussed" as it is.
+
+`isInstruction` is a list of command verbs for English and one for Indonesian, with `NLTagger` to tell
+"Review the contract" from "Review meetings move to Friday". Probed on 23 sentences written for
+it: 22 right, and "Move out migration needs time" taken for a command. A wrong yes costs a
+statement the word "Discussed:" in front; nothing is dropped on its say-so.
+
+Counts after all of it, one run each:
+
+| | Nine-minute call | Two-hour call |
+|---|---|---|
+| Sides known, live / after the call | yes / yes | no / no |
+| Action items | 2 | 19 |
+| … with a named owner | 0 | 2 |
+| … taken on by a speaker / asked for | 1 / 1 | 0 / 0 |
+| … "Owner not named" | 0 | 17 |
+| … with a date | 0 | 0 |
+| Decisions | 0 | 3 |
+| Summary bullets | 5 | 5 |
+| … marked "To do:" or "Discussed:" | 3 | 1 |
+| … still commands, unmarked | 0 | 0 |
+| Written items with a figure the transcript lacks | 0 of 18 | 0 of 70 |
+| Cards, then notes | 8 s, 5 s | 180 s, 24 s |
+
+The model suite (`EDICT_MODEL_TESTS=1`, 10 tests) passed with these changes; the synthetic
+briefing's first key point is one of its two tasks and now reads "To do: …".
+
+Not verified:
+
+- **"You" on a real action item.** Neither recording could show it: one has only the other side,
+  the other is refused by the echo test. A recording with both sides clean has not been made
+  since. Unit tests cover the rule.
+- **A colleague beside the user**, speaking into the same microphone, would be "You".
+- **The two thresholds** against any recording but the one they were set on.
+- **A due date on a real task**, and a sentence that names a day for another reason ("what we
+  discussed on Monday") lending it to the task.
+- **The topic writer changing a meaning.** On the nine-minute call a card's "… requested" came
+  out of its topic as "… confirmed". Figures are checked between the steps; verbs are not.
+- **Open questions and a decision's reason** are in the standard and not written by Edict. A
+  fifth list on the card was not tried: the four there were balanced by measurement, and the six
+  rows above are what small changes to that prompt did.
+- The board was rendered from fixtures; the read-out and the Markdown file were checked in tests.
+  None was seen in the running app.
 
 ## The microphone during a call that uses voice processing (2026-12-03)
 

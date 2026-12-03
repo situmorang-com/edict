@@ -130,15 +130,74 @@ public struct MeetingLine: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
-/// Something someone committed to doing.
+/// An action item: who does what by when. The task is always there; the owner and the date only
+/// when the meeting gave them (`skills/meeting-minutes`, "Action item").
 public struct MeetingAction: Codable, Sendable, Hashable {
-    public var text: String
-    /// Who said they would do it, only when the transcript names them. Never guessed.
-    public var owner: String?
 
-    public init(text: String, owner: String? = nil) {
+    /// Somebody in the meeting, as far as the recording tells them apart: the track they spoke on,
+    /// and the voice when the after-call pass labelled one.
+    public struct Party: Codable, Sendable, Hashable {
+        public var side: MeetingSpeaker
+        public var voice: String?
+
+        public init(side: MeetingSpeaker, voice: String? = nil) {
+            self.side = side
+            self.voice = voice
+        }
+    }
+
+    /// The task, in a few words.
+    public var text: String
+    /// Who is to do it, only when the transcript names them. Never guessed.
+    public var owner: String?
+    /// Who took it on in their own words — the speaker of "I'll send it". `nil` when nobody did,
+    /// and for every task noted before 2026-12-03.
+    public var by: Party?
+    /// Who asked for it — the speaker of "can you send me the deck?" — when that is all that is
+    /// known. Who was asked is not recorded: on a call with three people it cannot be told.
+    public var askedBy: Party?
+    /// When it is to be done by, in the words that were used: "by Thursday", "besok". Never worked
+    /// out from anything else; ``MeetingDue`` turns it into a date for showing.
+    public var due: String?
+
+    public init(text: String, owner: String? = nil, by: Party? = nil, askedBy: Party? = nil, due: String? = nil) {
         self.text = text
         self.owner = owner
+        self.by = by
+        self.askedBy = askedBy
+        self.due = due
+    }
+
+    /// Who the action item belongs to, for showing: the name that was said, else whoever took it
+    /// on — "You", the name the user gave that voice, or "Them". `nil` when the meeting gave no owner.
+    public func ownerLabel(names: [String: String]? = nil) -> String? {
+        if let owner = owner?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty { return owner }
+        return by.map { Self.label(for: $0, names: names) }
+    }
+
+    /// The line under the task: its owner, or who asked for it, or that no owner was named — then
+    /// the date. An action item with no owner says so rather than leaving a gap, because an
+    /// unowned task is the one that does not get done.
+    public func detail(names: [String: String]? = nil, meetingDate: Date, timeZone: TimeZone = .current) -> String {
+        var parts: [String] = []
+        if let who = ownerLabel(names: names) {
+            parts.append(who)
+        } else if let askedBy {
+            parts.append("Asked by \(Self.label(for: askedBy, names: names))")
+        } else {
+            parts.append("Owner not named")
+        }
+        if let due, let label = MeetingDue.label(for: due, meetingDate: meetingDate, timeZone: timeZone) {
+            parts.append(label)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func label(for party: Party, names: [String: String]?) -> String {
+        if let voice = party.voice, let name = names?[voice]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return party.side.label
     }
 }
 
@@ -336,6 +395,45 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
             stage: endedAt == nil ? .live : .closed,
             updatedAt: summaryUpdatedAt ?? startedAt
         )
+    }
+
+    /// The share of the microphone's lines that may be the call coming out of the speakers before
+    /// the tracks stop telling the two sides apart. A guess, not a measurement: the one recording
+    /// it was set against had nearly every microphone line an echo, and a clean one has none.
+    public static let echoedShare = 0.2
+    /// How far the user's share of the words may differ between the live transcript and the
+    /// after-call one before the after-call voices are not believed. A guess as well.
+    public static let sideShareSlack = 0.25
+
+    /// Whether a line's track says whose side it is. Decides whether an action item can say who
+    /// took it on: "You" on somebody else's promise is worse than no name.
+    ///
+    /// True when the call's sound was heard — so the microphone is the user and the rest is
+    /// everyone else — and the microphone was not hearing the call as well. False for a meeting
+    /// that came in through the microphone alone, where "You" would be whoever was in the room,
+    /// and for one recorded with the call on the speakers before the echo was filtered
+    /// (2026-12-02), whose microphone track holds both sides.
+    public var sidesKnown: Bool {
+        guard lines.contains(where: { $0.speaker == .others }) else { return false }
+        let mine = lines.filter { $0.speaker == .me }
+        guard !mine.isEmpty else { return true }
+        let echoed = mine.filter { MeetingEcho.isEcho($0, in: lines) }.count
+        return Double(echoed) <= Self.echoedShare * Double(mine.count)
+    }
+
+    /// The same for the after-call transcript, whose sides come from a speaker model's voices
+    /// (`MeetingVoices.mine`): believed only when the live sides are, and when the user's share of
+    /// the words there is about what it was live. Measured 2026-12-03 on a two-hour call: all five
+    /// voices had been given to the user, and fourteen of the presenter's promises would have
+    /// been shown as the user's.
+    public var accurateSidesKnown: Bool {
+        guard sidesKnown, let accurate = accurateLines, !accurate.isEmpty else { return false }
+        func mineShare(_ lines: [MeetingLine]) -> Double {
+            let total = lines.reduce(0) { $0 + $1.wordCount }
+            guard total > 0 else { return 0 }
+            return Double(lines.filter { $0.speaker == .me }.reduce(0) { $0 + $1.wordCount }) / Double(total)
+        }
+        return abs(mineShare(accurate) - mineShare(lines)) <= Self.sideShareSlack
     }
 
     public var duration: TimeInterval? { endedAt.map { $0.timeIntervalSince(startedAt) } }

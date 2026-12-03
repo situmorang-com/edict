@@ -57,13 +57,22 @@ public enum MeetingNotesCheck {
     /// With `said` — the stretch, a line at a time — a decision has to have been agreed and a task
     /// taken on (``isAgreed(_:in:)``, ``isCommitted(_:in:source:)``). One that was not is still
     /// something that was said, so it is kept as a point, after the model's own.
+    ///
+    /// With `discussedLabel` — "Discussed", in the meeting's language — one of those that was
+    /// written as a command is kept as "Discussed: start on 1 February".
+    ///
+    /// With `parties` — who said each line of `said`, where the recording can tell — an action
+    /// item also learns who took it on or who asked for it. When it is due comes from the words
+    /// that took it on (``MeetingDue``).
     static func vet(
         points: [String],
         decisions: [String],
         actions: [MeetingAction],
         source: String,
         earlier: [String],
-        said: [String]? = nil
+        said: [String]? = nil,
+        discussedLabel: String? = nil,
+        parties: [MeetingAction.Party]? = nil
     ) -> VettedCard {
         var firings: [Firing: Int] = [:]
         let supported = supportedNumbers(in: source)
@@ -71,15 +80,33 @@ public enum MeetingNotesCheck {
         var points = points
         var decisions = decisions
         var actions = actions
+        // The stretch a sentence at a time, each with who said it when that is known.
+        var sentences: [String]?
+        var sentenceParties: [MeetingAction.Party?] = []
         if let said {
-            let sentences = said.flatMap(MeetingOutline.sentences(in:))
+            var all: [String] = []
+            for (index, line) in said.enumerated() {
+                let own = MeetingOutline.sentences(in: line)
+                all += own
+                let party = parties.flatMap { $0.count == said.count ? $0[index] : nil }
+                sentenceParties += Array(repeating: party, count: own.count)
+            }
+            sentences = all
+        }
+        if let sentences {
             let loose = decisions.filter { !isAgreed($0, in: sentences) }
             decisions.removeAll { loose.contains($0) }
             let untaken = actions.filter { !isCommitted($0.text, in: sentences, source: source) }
             actions.removeAll { untaken.contains($0) }
             if !loose.isEmpty { firings[.notAgreed] = loose.count }
             if !untaken.isEmpty { firings[.notCommitted] = untaken.count }
-            points += loose + untaken.map(\.text)
+            // Kept, but not as it was worded. "Start on 1 February", standing among the points,
+            // reads as something settled or something to do, and it is neither: it was talked
+            // about. So a point that was written as a command says so.
+            points += (loose + untaken.map(\.text)).map { item in
+                guard let discussedLabel else { return item }
+                return labelled(item, discussed: discussedLabel, toDo: nil, actions: [])
+            }
         }
 
         func keep(_ raw: String) -> String? {
@@ -94,7 +121,6 @@ public enum MeetingNotesCheck {
         }
 
         let keptDecisions = decisions.compactMap(keep).prefix(3)
-        let sentences = said?.flatMap(MeetingOutline.sentences(in:))
         var keptActions: [MeetingAction] = []
         for action in actions {
             guard let text = keep(action.text) else { continue }
@@ -108,7 +134,8 @@ public enum MeetingNotesCheck {
             // two customers" was given to Budi, who was named two sentences on. And the other way:
             // a task said of somebody by name is theirs, whether or not the model filled the name
             // in — on a two-hour briefing it filled in none of 18.
-            if let sentences, let taken = Self.taken(action.text, in: sentences, source: source) {
+            let taken = sentences.flatMap { Self.taken(action.text, in: $0, source: source) }
+            if let taken {
                 if let name = owner {
                     let first = name.split(separator: " ").first.map(String.init) ?? name
                     if !CleanUpCheck.containsWholePhrase(normalized(taken.sentence), normalized(first)) { owner = nil }
@@ -118,7 +145,20 @@ public enum MeetingNotesCheck {
             if action.owner.map({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) == true, owner == nil {
                 firings[.ownerDropped, default: 0] += 1
             }
-            keptActions.append(MeetingAction(text: text, owner: owner))
+            var kept = MeetingAction(text: text, owner: owner)
+            if let taken {
+                // Whoever said "I'll send it" took it on; whoever said "can you send it" asked for
+                // it. Who was asked is not written down: with more than two people on a call the
+                // words do not say. A time named in the same breath is when it is due.
+                let party = taken.cue < sentenceParties.count ? sentenceParties[taken.cue] : nil
+                switch taken.kind {
+                case .own: kept.by = party
+                case .asked: kept.askedBy = party
+                case .named, .flagged, .dated: break
+                }
+                kept.due = MeetingDue.said(in: taken.sentence)
+            }
+            keptActions.append(kept)
         }
         let keptPoints = points.compactMap(keep).prefix(said == nil ? 3 : cardPoints)
         return VettedCard(points: Array(keptPoints), decisions: Array(keptDecisions), actions: Array(keptActions.prefix(4)), firings: firings)
@@ -356,25 +396,28 @@ public enum MeetingNotesCheck {
     /// The one after, because a thing and what is done about it are often two sentences by two
     /// people. Not the one before: measured on the tests here, that lent a rule the "I will" of
     /// whatever happened to be said just ahead of it.
-    static func sentences(behind item: String, in sentences: [String]) -> [(sentence: String, next: String?)] {
+    static func sentences(behind item: String, in sentences: [String]) -> [(index: Int, sentence: String, next: String?)] {
         let wanted = Array(MeetingOutline.telling(item).keys)
         guard !wanted.isEmpty else { return [] }
-        var out: [(share: Double, sentence: String, next: String?)] = []
+        var out: [(share: Double, index: Int, sentence: String, next: String?)] = []
         for (index, sentence) in sentences.enumerated() {
             let words = Array(MeetingOutline.telling(sentence).keys)
             let shared = wanted.filter { word in words.contains { MeetingOutline.sameWord($0, word) } }.count
             let share = Double(shared) / Double(wanted.count)
             guard share >= sourceShare - 0.0001 else { continue }
-            out.append((share, sentence, index + 1 < sentences.count ? sentences[index + 1] : nil))
+            out.append((share, index, sentence, index + 1 < sentences.count ? sentences[index + 1] : nil))
         }
         // The likeliest first; the sort is stable, so equals stay in the order they were said.
-        return out.sorted { $0.share > $1.share }.map { ($0.sentence, $0.next) }
+        return out.sorted { $0.share > $1.share }.map { ($0.index, $0.sentence, $0.next) }
     }
 
     /// A task taken on: how, and the sentence that did it.
     struct Taken: Sendable, Hashable {
         var kind: Commitment
         var sentence: String
+        /// Which of the stretch's sentences did the taking on: the one the task came from, or the
+        /// short answer to it. Whoever said that one is who took the task on, or who asked for it.
+        var cue: Int
     }
 
     /// How a noted task was taken on where it was said: in the likeliest sentence it came from
@@ -382,10 +425,12 @@ public enum MeetingNotesCheck {
     ///
     /// - Parameter source: the whole stretch, to tell a name from a noun that opens a sentence.
     static func taken(_ item: String, in sentences: [String], source: String) -> Taken? {
-        for (sentence, next) in Self.sentences(behind: item, in: sentences) {
-            if let kind = commitment(in: sentence, source: source) { return Taken(kind: kind, sentence: sentence) }
+        for (index, sentence, next) in Self.sentences(behind: item, in: sentences) {
+            if let kind = commitment(in: sentence, source: source) { return Taken(kind: kind, sentence: sentence, cue: index) }
             if let next, next.split(whereSeparator: \.isWhitespace).count <= replyWords,
-               let kind = commitment(in: next, source: source) { return Taken(kind: kind, sentence: sentence + " " + next) }
+               let kind = commitment(in: next, source: source) {
+                return Taken(kind: kind, sentence: sentence + " " + next, cue: index + 1)
+            }
         }
         return nil
     }
@@ -760,6 +805,101 @@ public enum MeetingNotesCheck {
         }
         return HighlightsVerdict(result: .success(Array(kept.prefix(limit))), firings: firings)
     }
+
+    // MARK: A statement, or a command
+
+    /// Verbs a note opens with when it is written as an order: "Confirm the monthly cost", "Kirim
+    /// penawaran revisi". Many are nouns too ("Support tickets fell by a third"), which is why an
+    /// English bullet is also put to the tagger.
+    private static let commandOpeners: Set<String> = [
+        "add", "arrange", "ask", "book", "build", "call", "check", "clarify", "clear", "collect", "complete", "confirm",
+        "consider", "contact", "coordinate", "create", "decide", "define", "deliver", "determine", "discuss", "draft",
+        "email", "ensure", "evaluate", "explore", "finalise", "finalize", "find", "finish", "fix", "follow", "gather",
+        "get", "give", "identify", "implement", "inform", "install", "investigate", "keep", "make", "migrate", "move",
+        "notify", "obtain", "organise", "organize", "pay", "plan", "prepare", "provide", "purchase", "remind", "remove",
+        "request", "resolve", "review", "revise", "run", "schedule", "send", "set", "share", "sign", "start", "submit",
+        "test", "track", "update", "upload", "use", "validate", "verify", "wait", "write",
+        "agree", "attend", "bring", "include", "invite", "nominate", "propose", "register", "renew", "reply", "respond",
+        "retrieve", "return",
+    ]
+    private static let commandOpenersIndonesian: Set<String> = [
+        "atur", "bahas", "buat", "cek", "diskusikan", "gunakan", "hubungi", "jadwalkan", "kirim", "kirimkan",
+        "konfirmasi", "konfirmasikan", "lengkapi", "mulai", "pastikan", "periksa", "selesaikan", "siapkan", "tanyakan",
+        "tentukan", "tinjau", "tunggu",
+    ]
+
+    /// Whether a note is written as a command — a task — rather than as a statement of what was
+    /// said or settled. A summary bullet says what happened; "Confirm the monthly cost" tells the
+    /// reader to do something, and belongs under the action items if it belongs anywhere.
+    ///
+    /// Measured 2026-12-03 on a real client call: all five summary bullets opened this way.
+    static func isInstruction(_ item: String) -> Bool {
+        let text = tidyItem(item)
+        guard let first = normalized(text).split(separator: " ").first.map(String.init) else { return false }
+        if commandOpenersIndonesian.contains(first) { return true }
+        guard opensLikeCommand(text) else { return false }
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = text
+        tagger.setLanguage(.english, range: text.startIndex..<text.endIndex)
+        var classes: [NLTag] = []
+        tagger.enumerateTags(
+            in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace, .omitPunctuation]
+        ) { tag, _ in
+            if let tag { classes.append(tag) }
+            return true
+        }
+        // Its opener read as a verb — or no verb read anywhere, as in "Clear internal systems
+        // before migration", whose "clear" the tagger takes for an adjective.
+        return classes.first == .verb || !classes.contains(.verb)
+    }
+
+    /// `item` as something a reader cannot mistake for a decision or an order: a command that is
+    /// one of the action items becomes "To do: …", any other command "Discussed: …", and a
+    /// statement is left as it is. "Discuss the timeline" becomes "Discussed: the timeline".
+    ///
+    /// Done in code because the model could not be got to do it. Measured 2026-12-03 on a real
+    /// call whose five summary bullets were all commands: asked again to state them, it wrote
+    /// "Who asked to start…" when told to begin with who, "The team must clear…" when told to give
+    /// each a subject — a duty nobody stated — and the same commands when told to say what was said.
+    static func labelled(_ item: String, discussed: String, toDo: String?, actions: [MeetingAction]) -> String {
+        let text = tidyItem(item)
+        // Being one of the action items is evidence too, so less will do: the bullet opens with a
+        // verb of command — "Clear the internal systems and check the cost" has a "clear" the
+        // tagger reads as an adjective — or with the very word the action item opens with, and
+        // says nothing with "is" or "will".
+        let words = normalized(text).split(separator: " ").map(String.init)
+        if let toDo, let first = words.first, words.allSatisfy({ !stating.contains($0) }),
+           actions.contains(where: { action in
+               MeetingOutline.same(action.text, text)
+                   && (opensLikeCommand(text) || normalized(action.text).split(separator: " ").first.map(String.init) == first)
+           }) {
+            return "\(toDo): " + text.prefix(1).lowercased() + text.dropFirst()
+        }
+        guard isInstruction(text) else { return item }
+        var rest = text
+        if let first = text.split(separator: " ").first, ["discuss", "bahas", "diskusikan"].contains(first.lowercased()) {
+            rest = text.dropFirst(first.count).trimmingCharacters(in: .whitespaces)
+        }
+        guard !rest.isEmpty else { return item }
+        return "\(discussed): " + rest.prefix(1).lowercased() + rest.dropFirst()
+    }
+
+    /// The looser half of ``isInstruction(_:)``: opens with a verb of command and has no "is" or
+    /// "will" in it. Enough by itself only beside other evidence — "Review meetings move to
+    /// Friday" passes it.
+    static func opensLikeCommand(_ item: String) -> Bool {
+        let words = normalized(tidyItem(item)).split(separator: " ").map(String.init)
+        guard let first = words.first else { return false }
+        if commandOpenersIndonesian.contains(first) { return true }
+        // "Start date is 1 February": a sentence with "is" in it is saying something.
+        return commandOpeners.contains(first) && words.allSatisfy { !stating.contains($0) }
+    }
+
+    /// Words that make a sentence a statement whatever it opens with.
+    private static let stating: Set<String> = [
+        "is", "are", "was", "were", "be", "been", "has", "have", "had", "will", "would", "can", "could", "should",
+        "must", "may", "might", "does", "did",
+    ]
 
     // MARK: Summary text
 
