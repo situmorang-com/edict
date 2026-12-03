@@ -44,8 +44,13 @@ public enum MeetingNotesCheck {
         var points: [String]
         var decisions: [String]
         var actions: [MeetingAction]
+        /// `nil` when no questions were asked for.
+        var questions: [String]?
         var firings: [Firing: Int]
     }
+
+    /// The most open questions a card keeps.
+    static let cardQuestions = 3
 
     /// The most points a card keeps: the model's three, and room for "decisions" and "tasks" that
     /// turned out to be neither.
@@ -72,7 +77,8 @@ public enum MeetingNotesCheck {
         earlier: [String],
         said: [String]? = nil,
         discussedLabel: String? = nil,
-        parties: [MeetingAction.Party]? = nil
+        parties: [MeetingAction.Party?]? = nil,
+        questions: [String]? = nil
     ) -> VettedCard {
         var firings: [Firing: Int] = [:]
         let supported = supportedNumbers(in: source)
@@ -160,13 +166,20 @@ public enum MeetingNotesCheck {
             }
             keptActions.append(kept)
         }
+        // Open questions before the points, so a point that only restates one is what goes. They
+        // come from ``openQuestions(in:source:)``, not the model; here they only lose the ones
+        // that repeat a decision, a task or an earlier question.
+        let keptQuestions = questions.map { Array($0.compactMap(keep).prefix(cardQuestions)) }
         let keptPoints = points.compactMap(keep).prefix(said == nil ? 3 : cardPoints)
-        return VettedCard(points: Array(keptPoints), decisions: Array(keptDecisions), actions: Array(keptActions.prefix(4)), firings: firings)
+        return VettedCard(
+            points: Array(keptPoints), decisions: Array(keptDecisions), actions: Array(keptActions.prefix(4)),
+            questions: keptQuestions, firings: firings
+        )
     }
 
     /// Every item on a card as text, in board order.
     static func items(of card: MeetingCard) -> [String] {
-        card.points + card.decisions + card.actions.map(\.text)
+        card.points + card.decisions + card.actions.map(\.text) + (card.questions ?? [])
     }
 
     /// Trimmed, with a leading bullet or numeral removed.
@@ -446,6 +459,119 @@ public enum MeetingNotesCheck {
             !matches(agreement, in: pair.sentence).isEmpty || pair.next.map { !matches(agreement, in: $0).isEmpty } == true
         }
     }
+
+    // MARK: Left open
+
+    /// Somebody in the room saying they do not know: "I'm not sure", "we don't know yet", "we
+    /// haven't decided", "kami belum tahu". First person only: "if you are not sure, ask him" and
+    /// "they don't know whether it is finished" are advice and report, and were every one of the
+    /// nine a looser pattern found in a two-hour briefing.
+    private static let unsureCue = pattern(
+        #"\b(i'm|i’m|i am|we're|we’re|we are) (still )?not (yet |so |too |really |quite )?(sure|certain)( yet)?\b"#
+            + #"|\b(i|we) (still |really )?(don't|don’t|do not) (yet |really )?know( yet)?\b"#
+            + #"|\b(i|we) (still )?(haven't|haven’t|have not) (yet )?(decided|agreed|settled|confirmed|figured out|worked out)( yet)?\b"#
+            + #"|\b(saya|aku|kami|kita) (juga )?(masih )?(belum|kurang|tidak|nggak|enggak|gak|ga) (tahu|tau|yakin|pasti)\b"#,
+        ignoringCase: true
+    )
+
+    /// A thing said to be unsettled: "the start date is still to be decided", "that's not
+    /// confirmed yet", "harganya belum diputuskan". Not "it depends on …", which is how a rule is
+    /// explained, and not a bare "is open", which is also a shop.
+    private static let pendingCue = pattern(
+        #"\b(is|are|it's|it’s|that's|that’s) (still |also )?(not (yet )?(decided|settled|confirmed|agreed|clear|final|finalized|finalised)|undecided|unclear|to be (decided|confirmed|determined|agreed))\b"#
+            + #"|\b(still|remains?) (open|unclear|pending|undecided|to be (decided|confirmed|determined|agreed))\b"#
+            + #"|\btb[dc]\b|\bopen question\b"#
+            + #"|\bbelum (jelas|pasti|diputuskan|dipastikan|ada keputusan|final)\b|\bmasih (menunggu|terbuka)\b"#,
+        ignoringCase: true
+    )
+
+    /// What follows "I'm not sure" when it is about something: "… whether training is included",
+    /// "… how much it costs". Straight after, with no comma: "I don't know, maybe we could …" is a
+    /// way of starting a sentence.
+    private static let unsureOf = pattern(
+        #"^ (yet |exactly |really )?(whether|if|what|which|who|when|where|how|why|about|apakah|siapa|kapan|berapa|bagaimana|gimana|kenapa|soal|tentang)\b"#,
+        ignoringCase: true
+    )
+
+    /// "I don't know if you guys have seen this" asks the room nothing.
+    private static let unsureOfTheRoom = pattern(
+        #"^ (yet |exactly |really )?(if|whether|apakah) (you|anyone|anybody|everyone|everybody|kalian|anda)\b"#,
+        ignoringCase: true
+    )
+
+    /// "If we're not sure, we escalate": a rule, with nothing open in it.
+    private static let conditional = pattern(#"\b(if|when|whenever|unless|in case|kalau|jika|bila|apabila|misalnya)\b[^,;]*$"#, ignoringCase: true)
+
+    /// "I'm not sure you can hear me", "I don't know if you can see this": unsettled, but not
+    /// about the meeting's business.
+    private static let openAside = pattern(
+        #"\b(hear|see) (me|us|you|this|that|it|my|the screen)\b|\b(my|the) (screen|mic|microphone|camera|audio|video|connection)\b"#
+            + #"|\b(dengar|kedengaran|kelihatan|layar|suara saya)\b"#,
+        ignoringCase: true
+    )
+
+    /// The fewest and the most words an open question runs to. Shorter says nothing by itself
+    /// ("Not sure yet."); longer is a speech, not a question.
+    static let openQuestionWords = 5...32
+    /// How far into a sentence "I'm not sure" may start and still be the reply to the question
+    /// before it: "Honestly, I don't know."
+    static let replyOpening = 3
+
+    /// What a stretch itself says it left unsettled, in the words that were used.
+    ///
+    /// The model is not asked. It was (2026-12-03): given a fifth list for "questions nobody
+    /// answered" it filled it on nearly every stretch, could not tell an answered question from
+    /// an open one — 33 came back from a two-hour briefing, a microphone check among them — and
+    /// moved the four lists beside it. Whether a question was answered is a judgement; whether
+    /// somebody *said* a thing was not settled is something to look for. So this keeps only:
+    ///
+    /// - a sentence that says so and says what ("We haven't decided whether training is
+    ///   included", "The start date is still to be decided"), or
+    /// - the question such a sentence replies to ("Is training included?" — "I'm not sure yet").
+    ///
+    /// And not when the same breath takes on finding out ("I'm not sure, let me check"): that is
+    /// an action item, and the standard lists a thing once.
+    ///
+    /// It misses every question that was simply never answered. That is the side to err on: a
+    /// wrong "open" sends somebody chasing an answer the meeting already gave.
+    static func openQuestions(in said: [String], source: String) -> [String] {
+        let sentences = said.flatMap(MeetingOutline.sentences(in:))
+        var out: [String] = []
+        for (index, sentence) in sentences.enumerated() {
+            guard matches(openAside, in: sentence).isEmpty else { continue }
+            let unsure = matches(unsureCue, in: sentence).first { !isConditional($0, in: sentence) }
+            let pending = matches(pendingCue, in: sentence).first { !isConditional($0, in: sentence) }
+            guard let cue = unsure ?? pending, let range = Range(cue.range, in: sentence) else { continue }
+
+            var text: String?
+            let before = sentence[..<range.lowerBound].split(whereSeparator: \.isWhitespace).count
+            if index > 0, before <= replyOpening, sentences[index - 1].hasSuffix("?"), matches(openAside, in: sentences[index - 1]).isEmpty,
+               openQuestionWords.contains(wordCount(sentences[index - 1])) {
+                // The question says what is open better than the "I'm not sure" that answers it.
+                text = sentences[index - 1]
+            } else if unsure == nil {
+                text = sentence
+            } else {
+                let rest = String(sentence[range.upperBound...])
+                if !matches(unsureOf, in: rest).isEmpty, matches(unsureOfTheRoom, in: rest).isEmpty { text = sentence }
+            }
+            guard let text, openQuestionWords.contains(wordCount(text)) else { continue }
+
+            if commitment(in: sentence, source: source) != nil { continue }
+            if index + 1 < sentences.count, wordCount(sentences[index + 1]) <= replyWords, commitment(in: sentences[index + 1], source: source) != nil {
+                continue
+            }
+            if !out.contains(where: { MeetingOutline.same($0, text) }) { out.append(text) }
+        }
+        return out
+    }
+
+    private static func isConditional(_ cue: NSTextCheckingResult, in sentence: String) -> Bool {
+        guard let range = Range(cue.range, in: sentence) else { return false }
+        return !matches(conditional, in: String(sentence[..<range.lowerBound])).isEmpty
+    }
+
+    private static func wordCount(_ text: String) -> Int { text.split(whereSeparator: \.isWhitespace).count }
 
     // MARK: Topic
 

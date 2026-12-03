@@ -532,16 +532,24 @@ from `Engine/`. Four rules hold:
 **Minutes** (2026-12-03). `skills/meeting-minutes/SKILL.md` is the standard the notes follow: the
 sections and their order, and what a summary bullet, a decision and an action item are. It is
 written for any agent that writes minutes, and Edict is one implementation of it.
-`Data/MeetingMinutes.swift` and `Data/MeetingDue.swift` are **data** and pure. Five rules hold:
+`Data/MeetingMinutes.swift` and `Data/MeetingDue.swift` are **data** and pure. These rules hold:
 
 - **One layout, said once.** The headings, their order and what an empty section says come from
   `MeetingMinutes`; the board, the read-out and the Markdown file take them from there. Summary,
-  then Decisions, then Action items, then Discussed. Decisions and Action items are shown even
-  when empty.
+  then Decisions, then Action items, then Open questions, then Discussed. Decisions, Action items
+  and Open questions are shown even when empty.
 - **An action item's owner is as said.** `owner` is a name that was spoken. `by` is whoever said
-  they would do it and `askedBy` whoever asked for it, both read from the track the sentence was
-  on, and only when `MeetingRecord.sidesKnown`. Who was asked is never written. `MeetingAction.detail`
-  is the one place that words it, including "Owner not named".
+  they would do it and `askedBy` whoever asked for it. Both carry a side ("You", "Them") only when
+  `MeetingRecord.sidesKnown`. When it is not, and the after-call pass has told the voices apart,
+  they carry the voice alone (`Party.side == nil`), shown as the name the user gave it or "Speaker
+  B". Who was asked is never written. `MeetingAction.detail` is the one place that words it,
+  including "Owner not named".
+- **An open question is found, not written.** `MeetingNotesCheck.openQuestions` reads the stretch
+  for somebody saying a thing is unsettled, and keeps their sentence or the question it answered.
+  The model is not asked. `MeetingCard.questions` and `MeetingNotes.openQuestions` are `nil` on
+  notes from before they were looked for, and such notes show no section: `nil` is "not looked
+  for", `[]` is "none". A question that is also an action item is listed with the action items
+  only (`MeetingOutline.openQuestions`).
 - **A due date is the words that were used.** `MeetingAction.due` stores them; `MeetingDue` finds
   them in the sentence that took the task on and resolves a day against the meeting's date when it
   is shown. The model is never asked for a date.

@@ -6,13 +6,14 @@ import Foundation
 /// Markdown file say the same thing in the same order.
 ///
 /// The order and what each section may hold are the minutes standard in `skills/meeting-minutes`:
-/// summary, decisions, action items, then the discussion they came out of. A section with nothing
+/// summary, decisions, action items, open questions, then the discussion they came out of. A section with nothing
 /// in it still appears and says so.
 public enum MeetingMinutes {
 
     public static let summary = "Summary"
     public static let decisions = "Decisions"
     public static let actionItems = "Action items"
+    public static let openQuestions = "Open questions"
     public static let discussed = "Discussed"
 
     /// What an empty section says. "Recorded", not "made": the notes can only vouch for what they

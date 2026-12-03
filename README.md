@@ -38,7 +38,7 @@ README used to claim "no network round trip", which was simply wrong.
 | **Text at your cursor** | A verified fallback ladder. Every insertion is *confirmed*, never assumed |
 | **A dictionary you teach** | Two mechanisms at once: the engine is biased toward your terms, and a guaranteed correction pass runs afterwards |
 | **File transcription** | Drop in audio or video — m4a, mp3, wav, aiff, caf, **mp4, mov**. Batch queue, per-word timestamps, TXT/SRT/VTT export |
-| **Meetings** | Both sides of a call, notes written on this Mac as it runs and laid out as minutes — a bullet summary, the decisions, the action items with who owns each and when it is due, then the discussion by topic — an after-call Whisper pass with named speakers, and a play key on the lines the two readers disputed |
+| **Meetings** | Both sides of a call, notes written on this Mac as it runs and laid out as minutes — a bullet summary, the decisions, the action items with who owns each and when it is due, what was said to be still open, then the discussion by topic — an after-call Whisper pass with named speakers, and a play key on the lines the two readers disputed |
 | **Scriptable** | Three Shortcuts actions and a read-only `edict` command |
 | **Searchable history** | With the raw-versus-corrected diff, so you can see what the dictionary actually did |
 | **33 languages, 54 locales** | Including Indonesian and Malay |

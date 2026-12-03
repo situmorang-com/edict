@@ -502,6 +502,7 @@ public final class MeetingController {
         if open == nil { notes.topics.append(topic) } else { notes.topics[notes.topics.count - 1] = topic }
         notes.decisions = MeetingOutline.decisions(cards)
         notes.followUps = MeetingOutline.followUps(cards)
+        notes.openQuestions = MeetingOutline.openQuestions(state.record.cards)
         notes.updatedAt = Date()
         state.record.notes = notes
         store.saveSoon(state.record)

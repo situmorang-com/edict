@@ -1212,6 +1212,9 @@ private struct MeetingCardView: View {
             if !card.actions.isEmpty {
                 MeetingActionSection(items: card.actions, record: record)
             }
+            if let questions = card.questions, !questions.isEmpty {
+                MeetingListSection(heading: MeetingMinutes.openQuestions, items: questions)
+            }
         }
         .padding(.horizontal, D.space.rowInset)
         .padding(.vertical, D.space.sm)
@@ -1362,6 +1365,12 @@ private struct SoFarColumn: View {
             MeetingListSection(heading: MeetingMinutes.decisions, items: notes.decisions, whenEmpty: none)
             SeamDivider(.horizontal)
             MeetingActionSection(items: notes.followUps, record: state.record, whenEmpty: none)
+            // Absent, not empty, on notes written before open questions were looked for: "None
+            // recorded" would claim a look that never happened.
+            if let questions = notes.openQuestions {
+                SeamDivider(.horizontal)
+                MeetingListSection(heading: MeetingMinutes.openQuestions, items: questions, whenEmpty: none)
+            }
             if !notes.topics.isEmpty {
                 SeamDivider(.horizontal)
                 SilkscreenLabel(MeetingMinutes.discussed, weight: .tiny)
@@ -1508,6 +1517,9 @@ private struct MeetingReadOut: View {
                     "\(action.text) — " + action.detail(names: state.record.speakerNames, meetingDate: state.record.startedAt)
                         .replacingOccurrences(of: " · ", with: ", ")
                 })
+            }
+            if let questions = notes.openQuestions, !questions.isEmpty {
+                section(MeetingMinutes.openQuestions, items: questions)
             }
             ForEach(notes.topics) { topic in
                 section(

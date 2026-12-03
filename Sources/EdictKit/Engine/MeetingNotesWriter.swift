@@ -229,6 +229,7 @@ public actor MeetingNotesWriter {
     /// - Parameter sidesKnown: whether a line's track says whose it is. True on a call, where the
     ///   microphone is the user and the call's sound is everyone else; false when the whole meeting
     ///   came in through the microphone, where "You" would be whoever happened to be in the room.
+    ///   A line's voice still says who, once the after-call pass has told the voices apart.
     public func card(
         for lines: [MeetingLine],
         earlier: [MeetingCard],
@@ -258,7 +259,7 @@ public actor MeetingNotesWriter {
                 // The model's own verdict, and the conservative direction: it can only remove notes.
                 firings[.smallTalk, default: 0] += 1
                 finish(.card, started: started, attempts: attempts, firings: firings, kept: 0)
-                return MeetingCard(from: first.start, to: spoken.map(\.end).max() ?? first.end)
+                return MeetingCard(from: first.start, to: spoken.map(\.end).max() ?? first.end, questions: [])
             }
             let vetted = MeetingNotesCheck.vet(
                 points: draft.points,
@@ -268,12 +269,17 @@ public actor MeetingNotesWriter {
                 earlier: earlierItems,
                 said: spoken.map(\.text),
                 discussedLabel: NoteLabels(localeIdentifier: localeIdentifier).discussed,
-                parties: sidesKnown ? spoken.map { MeetingAction.Party(side: $0.speaker, voice: $0.voice == "?" ? nil : $0.voice) } : nil
+                parties: spoken.map { line -> MeetingAction.Party? in
+                    let voice = line.voice == "?" ? nil : line.voice
+                    if sidesKnown { return MeetingAction.Party(side: line.speaker, voice: voice) }
+                    return voice.map { MeetingAction.Party(side: nil, voice: $0) }
+                },
+                questions: MeetingNotesCheck.openQuestions(in: spoken.map(\.text), source: source)
             )
             firings.merge(vetted.firings, uniquingKeysWith: +)
             let card = MeetingCard(
                 from: first.start, to: spoken.map(\.end).max() ?? first.end,
-                points: vetted.points, decisions: vetted.decisions, actions: vetted.actions
+                points: vetted.points, decisions: vetted.decisions, actions: vetted.actions, questions: vetted.questions
             )
             let written = MeetingNotesCheck.items(of: card).joined(separator: "\n")
             if !card.isEmpty, TextRefiner.languageDrifted(from: source, to: written) {
@@ -506,7 +512,10 @@ public actor MeetingNotesWriter {
         }
         if overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { overview = Self.plainOverview(from: topics) }
         progress(steps, steps)
-        return MeetingNotes(overview: overview, topics: topics, decisions: decisions, followUps: tasks, stage: stage)
+        return MeetingNotes(
+            overview: overview, topics: topics, decisions: decisions, followUps: tasks,
+            openQuestions: MeetingOutline.openQuestions(cards), stage: stage
+        )
     }
 
     /// Stop every generation in flight. The callers get `CancellationError`.

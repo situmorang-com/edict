@@ -1796,11 +1796,83 @@ Not verified:
   discussed on Monday") lending it to the task.
 - **The topic writer changing a meaning.** On the nine-minute call a card's "… requested" came
   out of its topic as "… confirmed". Figures are checked between the steps; verbs are not.
-- **Open questions and a decision's reason** are in the standard and not written by Edict. A
-  fifth list on the card was not tried: the four there were balanced by measurement, and the six
-  rows above are what small changes to that prompt did.
+- **A decision's reason** is in the standard and not written by Edict. Open questions are, since
+  later the same day: the next section.
 - The board was rendered from fixtures; the read-out and the Markdown file were checked in tests.
   None was seen in the running app.
+
+### Open questions, and a task's owner when the tracks cannot be believed (2026-12-03)
+
+The standard has an Open questions section and the notes did not. Two ways of filling it were
+measured on the same two private recordings as above (a nine-minute call with only the other side
+recorded, and a two-hour briefing), one run each, after-call transcript, the on-device model.
+
+**Asking the model.** A fifth list on the card, declared last so the other four are generated
+before it: "Questions someone asked that nobody answered, each written as a question", at most
+three. Its answers were then checked in code: kept when the sentence behind the item held words
+of not knowing, or ended in a question mark and the next sentence did not open with a settling
+word ("yes", "no", "correct", "sudah"…); the question-mark evidence was ignored on the one-sided
+call, where the answers were never recorded.
+
+| | Nine-minute call | Two-hour call |
+|---|---|---|
+| Questions the model listed | 8 | 71 |
+| … kept by the check | 0 | 33 |
+| Points on the cards, without → with the list | 16 → 17 | 230 → 240 |
+| Decisions, without → with | 0 → 0 | 3 → 6 |
+| Tasks, without → with | 2 → 2 | 19 → 20 |
+| Cards written in, without → with | not compared | 179 s → 283 s |
+
+The 33 were read. Most were not open questions: sound and camera checks, questions the presenter
+put to the room and answered, questions answered two or three sentences later. The model fills
+the list on nearly every stretch whether or not anything was left open, and a check on the next
+sentence cannot tell "answered later" from "never answered". The list also moved the lists beside
+it: three more decisions on the long call, not all of them things anybody agreed. On the fixtures
+(`EDICT_MODEL_TESTS=1`, 10 tests, all passing) the English card lost a decision to a point and the
+Indonesian card kept four items where it had kept six. Removed.
+
+**Looking for it in code.** `MeetingNotesCheck.openQuestions` reads the transcript itself. A first
+pattern took any words of not knowing ("not sure", "don't know", "still open", "need to
+decide"…): 0 on the short call, 9 on the long one, and none of the 9 was an open question — four
+were advice to "you" ("if you are not sure…"), three reported what somebody else does not know,
+one was a filler "I don't know" in front of a name, one a trailing "I'm not sure" about nothing
+that had been asked. The rule kept is narrower: first person only, not inside an "if", and either
+saying what is not known ("… whether", "… how much") or replying to a question, which is then
+what is listed; or a thing said to be "still to be decided" / "belum diputuskan". Not when the
+same sentence or a short reply takes on finding out, which makes it an action item.
+
+| | Nine-minute call | Two-hour call |
+|---|---|---|
+| Open questions, first pattern | 0 | 9 (0 real) |
+| Open questions, rule kept | 0 | 0 |
+| Points / decisions / tasks on the cards | 16 / 0 / 2 | 230 / 3 / 19 |
+| Cards, then notes | 7 s, 5 s | 179 s, 21 s |
+| Written items with a figure the transcript lacks | 0 of 18 | 0 of 71 |
+
+The model's lists are where they were before the fifth list, since the model is asked nothing
+new. The offline suite (1,340 tests) and the model suite (10 tests) pass.
+
+**A task's owner by voice.** On the two-hour call the sides are not believed (above), and 17 of
+19 action items read "Owner not named". The after-call pass had still told five voices apart.
+`MeetingAction.Party.side` is now optional: when the sides are not known and the line has a voice,
+the task is the voice's — "Speaker B", or the name once the user gives the voice one. On that
+call: 2 with a spoken name, 14 taken on by a voice, 1 asked for by a voice, 2 with nobody.
+
+Not verified:
+
+- **A real open question found.** The rule kept nothing on either recording, so its only true
+  positives are the unit tests' sentences. Whether either call held an open question it missed
+  was not established: nobody has listed them by hand.
+- **Recall is low by design.** A question nobody answered, with no "I don't know" after it, is
+  never listed, and on a one-sided call an "I'm not sure" on the unrecorded side is never heard.
+- **A question answered later by somebody else** ("I'm not sure." — "It's forty.") is listed as
+  open when the answer is more than a sentence away. Not seen; not ruled out.
+- **Whether a voice is the right person.** The 14 voice-owned tasks were not checked against the
+  recording by ear. The speaker model found four voices on the nine-minute call, of which only
+  the other side was recorded; how many people that was has not been checked. Edict passes it no
+  speaker count.
+- The section was rendered from fixtures on the board and checked in tests in the Markdown file.
+  It was not seen in the running app.
 
 ## The microphone during a call that uses voice processing (2026-12-03)
 

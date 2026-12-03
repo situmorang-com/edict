@@ -325,6 +325,12 @@ public final class MeetingStore {
             out += notes.decisions.isEmpty ? none : notes.decisions.enumerated().map { "\($0.offset + 1). \($0.element)\n" }.joined()
             out += "\n## \(MeetingMinutes.actionItems)\n\n"
             out += notes.followUps.isEmpty ? none : notes.followUps.map { taskLine($0, in: record, timeZone: timeZone) }.joined()
+            // Left out, not "None recorded", where nobody looked for them (notes from before
+            // Edict did).
+            if let questions = notes.openQuestions {
+                out += "\n## \(MeetingMinutes.openQuestions)\n\n"
+                out += questions.isEmpty ? none : questions.map { "- \($0)\n" }.joined()
+            }
             if !notes.topics.isEmpty {
                 out += "\n## \(MeetingMinutes.discussed)\n"
                 for topic in notes.topics {
@@ -351,6 +357,10 @@ public final class MeetingStore {
                     for action in card.actions {
                         out += "- \(action.text) — \(action.detail(names: record.speakerNames, meetingDate: record.startedAt, timeZone: timeZone))\n"
                     }
+                }
+                if let questions = card.questions, !questions.isEmpty {
+                    out += "\n**\(MeetingMinutes.openQuestions)**\n\n"
+                    for question in questions { out += "- \(question)\n" }
                 }
             }
         }

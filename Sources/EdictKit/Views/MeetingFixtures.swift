@@ -168,6 +168,7 @@ public enum MeetingFixtures {
             ],
             decisions: MeetingOutline.decisions(indonesianCards),
             followUps: MeetingOutline.followUps(indonesianCards),
+            openQuestions: MeetingOutline.openQuestions(indonesianCards),
             stage: .live,
             updatedAt: start.addingTimeInterval(540)
         )
@@ -338,6 +339,7 @@ public enum MeetingFixtures {
                 points: ["The twenty extra licences are not in the original quote; they are a change request."],
                 decisions: ["The extra licences go to the steering committee as a change request."],
                 actions: [MeetingAction(text: "Send the revised quote by Thursday", by: .init(side: .me), due: "by Thursday")],
+                questions: ["Does the steering committee meet again before the January wave?"],
                 createdAt: start.addingTimeInterval(at(6, 44))
             ),
             MeetingCard(
@@ -350,6 +352,7 @@ public enum MeetingFixtures {
                     MeetingAction(text: "Ask Legal to sign off on archiving", owner: "Budi Santoso", due: "this week"),
                     MeetingAction(text: "Run a trial migration on a copy of the data", by: .init(side: .others)),
                 ],
+                questions: ["We haven't decided how long the archive has to be kept."],
                 createdAt: start.addingTimeInterval(at(9, 19))
             ),
             MeetingCard(
@@ -409,6 +412,7 @@ public enum MeetingFixtures {
             ],
             decisions: MeetingOutline.decisions(cards),
             followUps: MeetingOutline.followUps(cards),
+            openQuestions: MeetingOutline.openQuestions(cards),
             stage: stage,
             updatedAt: updatedAt
         )
@@ -456,7 +460,8 @@ public enum MeetingFixtures {
         MeetingCard(
             from: 330, to: 590,
             points: ["Lisensi tambahan belum termasuk dalam penawaran awal."],
-            actions: [MeetingAction(text: "Kirim penawaran revisi paling lambat Kamis", by: .init(side: .me), due: "paling lambat Kamis")]
+            actions: [MeetingAction(text: "Kirim penawaran revisi paling lambat Kamis", by: .init(side: .me), due: "paling lambat Kamis")],
+            questions: ["Apakah pelatihan untuk kasir termasuk dalam penawaran revisi?"]
         ),
     ]
 }

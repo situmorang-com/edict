@@ -95,6 +95,15 @@ Something asked or raised that the meeting ended without settling **and nobody t
 as the question. Once somebody takes on finding the answer it is an action item, and is listed
 there.
 
+- A question that was answered is not open, however long the answer took to come.
+- A sound check ("can you hear me?"), a question put to the room for effect and a speaker's "I
+  don't know, maybe…" are not questions the meeting had.
+- When it is not clear whether a question was answered, leave it out. A wrong "open" sends
+  somebody after an answer the meeting already gave.
+
+Test: somebody reading only this line could go and get the answer, and the transcript does not
+already hold it.
+
 ## Discussed
 
 The discussion, cut into topics in the order they came up. Each topic has a title of two to six
@@ -131,7 +140,13 @@ the model's instructions: evidence for decisions and action items, figures and c
 `MeetingNotesCheck`, dates in `MeetingDue`, headings and order in `MeetingMinutes`. Change a
 definition here and there, and in `docs/CONTRACTS.md` ("Meeting notes"), in one commit.
 
-Two parts of the standard Edict does not write yet: **Open questions**, and a decision's stated
-reason. `docs/RECON.md` says why.
+**Open questions** are found in code, not written by the model
+(`MeetingNotesCheck.openQuestions`). Edict lists one only where the meeting itself said the thing
+was unsettled: a sentence that says so and says what ("We haven't decided whether training is
+included"), or the question that "I'm not sure yet" was the answer to. It is written in the words
+that were used. A question that was simply never answered is not listed; `docs/RECON.md` ("Open
+questions") has what asking the model for those produced.
+
+One part of the standard Edict does not write yet: a decision's stated reason.
 
 Where each rule comes from: [SOURCES.md](SOURCES.md).

@@ -82,6 +82,7 @@ struct MeetingNotesModelTests {
         var out: [String] = card.points.map { "  point: \($0)" }
         out += card.decisions.map { "  decided: \($0)" }
         out += card.actions.map { "  to do: \($0.text)" + ($0.owner.map { " [\($0)]" } ?? "") }
+        out += (card.questions ?? []).map { "  open: \($0)" }
         return out.isEmpty ? "  (empty)" : out.joined(separator: "\n")
     }
 
@@ -402,6 +403,7 @@ struct MeetingNotesCorpusTests {
         print("NOTES cards hold \(withNotes.flatMap(\.points).count) points, \(withNotes.flatMap(\.decisions).count) decisions, \(tasks.count) tasks "
             + "(\(tasks.filter { $0.owner != nil }.count) with a named owner, \(tasks.filter { $0.by != nil }.count) taken on by a speaker, "
             + "\(tasks.filter { $0.askedBy != nil }.count) asked for, \(tasks.filter { $0.due != nil }.count) with a date)")
+        print("NOTES open questions: \(withNotes.flatMap { $0.questions ?? [] }.count) on the cards, \(notes.openQuestions?.count ?? -1) in the notes; one-sided \(record.mySideMissing)")
         print("NOTES sides known: live \(record.sidesKnown), after the call \(record.accurateSidesKnown)")
         let open = notes.followUps.filter { $0.ownerLabel() == nil && $0.askedBy == nil }.count
         print("NOTES action items \(notes.followUps.count): \(open) with nobody named, \(notes.followUps.filter { $0.due != nil }.count) with a date; "

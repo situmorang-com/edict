@@ -137,10 +137,12 @@ public struct MeetingAction: Codable, Sendable, Hashable {
     /// Somebody in the meeting, as far as the recording tells them apart: the track they spoke on,
     /// and the voice when the after-call pass labelled one.
     public struct Party: Codable, Sendable, Hashable {
-        public var side: MeetingSpeaker
+        /// `nil` when the tracks cannot be believed (`MeetingRecord.sidesKnown`) and only the
+        /// voice is known.
+        public var side: MeetingSpeaker?
         public var voice: String?
 
-        public init(side: MeetingSpeaker, voice: String? = nil) {
+        public init(side: MeetingSpeaker?, voice: String? = nil) {
             self.side = side
             self.voice = voice
         }
@@ -169,7 +171,8 @@ public struct MeetingAction: Codable, Sendable, Hashable {
     }
 
     /// Who the action item belongs to, for showing: the name that was said, else whoever took it
-    /// on — "You", the name the user gave that voice, or "Them". `nil` when the meeting gave no owner.
+    /// on — "You", the name the user gave that voice, "Them", or "Speaker B" where only the voice is
+    /// known. `nil` when the meeting gave no owner.
     public func ownerLabel(names: [String: String]? = nil) -> String? {
         if let owner = owner?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty { return owner }
         return by.map { Self.label(for: $0, names: names) }
@@ -197,7 +200,9 @@ public struct MeetingAction: Codable, Sendable, Hashable {
         if let voice = party.voice, let name = names?[voice]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        return party.side.label
+        if let side = party.side { return side.label }
+        // Only a voice, and nobody has named it yet: what the transcript calls it.
+        return party.voice.map { "Speaker \($0)" } ?? "Unknown"
     }
 }
 
@@ -210,12 +215,15 @@ public struct MeetingCard: Codable, Sendable, Hashable, Identifiable {
     public var points: [String]
     public var decisions: [String]
     public var actions: [MeetingAction]
+    /// What was asked or raised in the stretch and not settled in it. `nil` on a card written
+    /// before open questions were looked for (2026-12-03): "not looked for" is not "none".
+    public var questions: [String]?
     public var createdAt: Date
 
     public init(
         id: UUID = UUID(), from: TimeInterval, to: TimeInterval,
         points: [String] = [], decisions: [String] = [], actions: [MeetingAction] = [],
-        createdAt: Date = Date()
+        questions: [String]? = nil, createdAt: Date = Date()
     ) {
         self.id = id
         self.from = from
@@ -223,10 +231,11 @@ public struct MeetingCard: Codable, Sendable, Hashable, Identifiable {
         self.points = points
         self.decisions = decisions
         self.actions = actions
+        self.questions = questions
         self.createdAt = createdAt
     }
 
-    public var isEmpty: Bool { points.isEmpty && decisions.isEmpty && actions.isEmpty }
+    public var isEmpty: Bool { points.isEmpty && decisions.isEmpty && actions.isEmpty && (questions ?? []).isEmpty }
 }
 
 /// One subject the meeting dealt with, and what mattered in it.
@@ -275,24 +284,28 @@ public struct MeetingNotes: Codable, Sendable, Hashable {
     public var decisions: [String]
     /// What someone has to do after the meeting.
     public var followUps: [MeetingAction]
+    /// What the meeting left unsettled and nobody took on. `nil` for notes written before open
+    /// questions were looked for, which show no such section; empty when none was found.
+    public var openQuestions: [String]?
     public var stage: Stage
     public var updatedAt: Date
 
     public init(
         overview: String = "", topics: [MeetingTopic] = [], decisions: [String] = [],
-        followUps: [MeetingAction] = [], stage: Stage = .live, updatedAt: Date = Date()
+        followUps: [MeetingAction] = [], openQuestions: [String]? = nil, stage: Stage = .live, updatedAt: Date = Date()
     ) {
         self.overview = overview
         self.topics = topics
         self.decisions = decisions
         self.followUps = followUps
+        self.openQuestions = openQuestions
         self.stage = stage
         self.updatedAt = updatedAt
     }
 
     public var isEmpty: Bool {
         overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && topics.isEmpty && decisions.isEmpty && followUps.isEmpty
+            && topics.isEmpty && decisions.isEmpty && followUps.isEmpty && (openQuestions ?? []).isEmpty
     }
 
     /// The overview as the bullets a reader is shown: its lines, or — for an overview written as
@@ -392,6 +405,7 @@ public struct MeetingRecord: Codable, Sendable, Hashable, Identifiable {
             overview: summary.trimmingCharacters(in: .whitespacesAndNewlines),
             decisions: MeetingOutline.decisions(cards),
             followUps: MeetingOutline.followUps(cards),
+            openQuestions: MeetingOutline.openQuestions(cards),
             stage: endedAt == nil ? .live : .closed,
             updatedAt: summaryUpdatedAt ?? startedAt
         )

@@ -415,6 +415,16 @@ public enum MeetingOutline {
         merged(cards.sorted { $0.from < $1.from }.flatMap(\.actions))
     }
 
+    /// Every open question on the cards, oldest first, repeats merged, without any that is one of
+    /// the action items: once somebody has taken on finding the answer it is listed there. `nil`
+    /// when no card was ever asked for questions.
+    public static func openQuestions(_ cards: [MeetingCard]) -> [String]? {
+        let asked = cards.sorted { $0.from < $1.from }.compactMap(\.questions)
+        guard !asked.isEmpty else { return nil }
+        let tasks = followUps(cards)
+        return merged(asked.flatMap { $0 }).filter { question in !tasks.contains { same($0.text, question) } }
+    }
+
     /// A topic made without the model, for when it cannot be asked: no title, and the cards' own
     /// items, repeats merged, up to `limit`.
     public static func plainTopic(from cards: [MeetingCard], id: UUID = UUID(), limit: Int = 5) -> MeetingTopic? {

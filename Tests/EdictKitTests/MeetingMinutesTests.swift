@@ -320,4 +320,97 @@ struct MeetingMinutesTests {
         #expect(MeetingMinutes.none(finished: false) == "None so far.")
         #expect(MeetingMinutes.none(finished: true) == "None recorded.")
     }
+
+    // MARK: Open questions
+
+    @Test("A question is open when the answer to it is that nobody knows, and is written as the question")
+    func openQuestionAsked() {
+        let said = ["Is the cashier training included in the revised quote?", "I'm not sure yet.", "Then the freeze starts on the fourteenth."]
+        #expect(MeetingNotesCheck.openQuestions(in: said, source: said.joined(separator: "\n"))
+            == ["Is the cashier training included in the revised quote?"])
+    }
+
+    @Test("A sentence that says a thing is unsettled, and says what, is kept as it was said", arguments: [
+        "We haven't decided whether the cashier training is included in the price.",
+        "I don't know how long the archive has to be kept for.",
+        "The start date for the Surabaya wave is still to be decided.",
+        "Kami belum tahu apakah pelatihan kasir termasuk dalam penawaran revisi.",
+        "Harga lisensi tambahan untuk Surabaya belum diputuskan sampai sekarang.",
+    ])
+    func openQuestionStated(sentence: String) {
+        #expect(MeetingNotesCheck.openQuestions(in: [sentence], source: sentence) == [sentence])
+    }
+
+    @Test("Advice, report, a sound check and a way of starting a sentence leave nothing open", arguments: [
+        "If you are not sure about the basics, you can always ask him.",
+        "They don't know whether the work is really complete or not.",
+        "I'm not sure if you can hear me clearly at the moment.",
+        "I don't know, maybe we could look at the sizing again together.",
+        "I don't know if you guys have seen the new partner portal already.",
+        "It is better to apply for a lower size when we are not sure.",
+        "Not sure yet.",
+        "The store is open until nine on weekdays and Saturdays.",
+    ])
+    func nothingOpen(sentence: String) {
+        #expect(MeetingNotesCheck.openQuestions(in: [sentence], source: sentence).isEmpty)
+    }
+
+    @Test("A question somebody takes on finding the answer to is an action item, not an open question")
+    func openQuestionTakenOn() {
+        let said = ["Is the cashier training included in the revised quote?", "I'm not sure, I will check with finance and let you know."]
+        #expect(MeetingNotesCheck.openQuestions(in: said, source: said.joined(separator: "\n")).isEmpty)
+        let reply = ["We haven't decided whether the cashier training is included in the price.", "I'll confirm that by Thursday."]
+        #expect(MeetingNotesCheck.openQuestions(in: reply, source: reply.joined(separator: "\n")).isEmpty)
+    }
+
+    @Test("The notes list an open question once, and not at all when it is already an action item")
+    func openQuestionsOfAMeeting() {
+        let question = "Does the steering committee meet again before the January wave?"
+        let task = MeetingAction(text: "Find out how long the archive has to be kept")
+        let cards = [
+            MeetingCard(from: 0, to: 60, points: ["Licences were discussed."], questions: [question]),
+            MeetingCard(from: 60, to: 120, actions: [task], questions: [question, "Find out how long the archive has to be kept?"]),
+        ]
+        #expect(MeetingOutline.openQuestions(cards) == [question])
+        // Cards written before open questions were looked for: not "none", but not looked for.
+        #expect(MeetingOutline.openQuestions([MeetingCard(from: 0, to: 60, points: ["Licences were discussed."])]) == nil)
+        #expect(MeetingOutline.openQuestions([MeetingCard(from: 0, to: 60, points: ["Licences were discussed."], questions: [])]) == [])
+    }
+
+    @Test("The minutes hold open questions after the action items, say so when there are none, and leave the section out when nobody looked")
+    func markdownOpenQuestions() {
+        var record = MeetingRecord(
+            title: "Northwind rollout", app: .whatsapp, startedAt: Self.monday, endedAt: Self.monday.addingTimeInterval(540),
+            localeIdentifier: "en-US"
+        )
+        func markdown(_ questions: [String]?) -> String {
+            record.notes = MeetingNotes(
+                overview: "The Surabaya wave moves to January.",
+                topics: [MeetingTopic(title: "Surabaya", from: 0, to: 540, points: ["The Surabaya wave moves to January."])],
+                openQuestions: questions, stage: .closed
+            )
+            return MeetingStore.markdown(record, timeZone: Self.utc)
+        }
+        #expect(markdown(["Does the steering committee meet again before the January wave?"]).contains("""
+            ## Action items
+
+            None recorded.
+
+            ## Open questions
+
+            - Does the steering committee meet again before the January wave?
+
+            ## Discussed
+            """))
+        #expect(markdown([]).contains("## Open questions\n\nNone recorded.\n\n## Discussed"))
+        #expect(!markdown(nil).contains("Open questions"))
+    }
+
+    @Test("With the sides unknown, a task is still whose voice took it on: the name once the voice has one")
+    func ownerByVoice() {
+        let action = MeetingAction(text: "Send the revised quote", by: .init(side: nil, voice: "B"))
+        #expect(action.ownerLabel(names: nil) == "Speaker B")
+        #expect(action.ownerLabel(names: ["B": "Budi Santoso"]) == "Budi Santoso")
+        #expect(MeetingAction(text: "Send the revised quote", by: .init(side: nil, voice: nil)).ownerLabel(names: nil) == "Unknown")
+    }
 }
