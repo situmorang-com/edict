@@ -58,18 +58,9 @@ public final class MeetingController {
     @ObservationIgnored private var micTask: Task<Void, Never>?
     /// The board's MUTE ME key, for the meeting in progress.
     @ObservationIgnored private var mutedInEdict = false
-    /// The two readings of a meeting's opening, while `MeetingLanguageWatch` has not chosen.
-    @ObservationIgnored private var languageWatch: LanguageWatch?
-    /// The second reading won: its results are the transcript, and the first analyzer's are not.
-    @ObservationIgnored private var readingAlternate = false
-
-    private struct LanguageWatch {
-        /// The language being compared with the one the meeting started in.
-        var other: String
-        /// What the meeting's own language has written, before any filter.
-        var current: [String] = []
-        var alternate: [MeetingLine] = []
-    }
+    /// Chooses, stretch by stretch, which of the two readings of the meeting in progress is its
+    /// transcript. `nil` when the meeting is read in one language only.
+    @ObservationIgnored private var weave: MeetingLanguageWeave?
     /// RECORD ME was chosen for this meeting (the call app's mute state could not be read).
     @ObservationIgnored private var recordMeWhenUnsure = false
 
@@ -230,8 +221,7 @@ public final class MeetingController {
         // Read before the microphone opens, so a user who joins already muted is never recorded.
         let initial = await micStatus(for: state.record.app)
         state.micStatus = initial
-        languageWatch = nil
-        readingAlternate = false
+        weave = nil
         let other = otherLanguage(than: state.record.localeIdentifier)
         let recorder = MeetingRecorder(
             engine: engine,
@@ -249,7 +239,10 @@ public final class MeetingController {
         do {
             let files = try await recorder.start()
             guard live === state else { return }
-            if let other, await recorder.readingBoth { languageWatch = LanguageWatch(other: other) }
+            let readTwice = await recorder.readTwice
+            if let other, !readTwice.isEmpty {
+                weave = MeetingLanguageWeave(first: state.record.localeIdentifier, second: other, readTwice: readTwice)
+            }
             state.record.audioFiles = files
             state.phase = .recording
             store.saveSoon(state.record)
@@ -298,29 +291,34 @@ public final class MeetingController {
         guard let state = live, state.phase.isLive || state.phase == .starting || state.phase == .finishing else { return }
         switch event {
         case .line(let line):
-            // The first analyzer, after the second reading took over: nothing of it is kept.
-            guard !readingAlternate else { return }
-            languageWatch?.current.append(line.text)
-            keep(line, in: state)
-            considerLanguage(in: state)
+            if weave != nil { take(weave!.add(line, second: false), in: state) } else { keep(line, in: state) }
         case .alternateLine(let line):
-            if readingAlternate {
-                keep(line, in: state)
-            } else if languageWatch != nil {
-                languageWatch?.alternate.append(line)
-                considerLanguage(in: state)
-            }
+            guard weave != nil else { return }
+            take(weave!.add(line, second: true), in: state)
         case .volatile(let speaker, let text):
-            guard !readingAlternate else { return }
+            // The live text is the reading the newest stretch is being kept in.
+            guard weave?.readingSecond(speaker) != true else { return }
             show(volatile: text, for: speaker, in: state)
         case .alternateVolatile(let speaker, let text):
-            guard readingAlternate else { return }
+            guard weave?.readingSecond(speaker) == true else { return }
             show(volatile: text, for: speaker, in: state)
         case .live(let speaker, let on):
             state.trackLive[speaker] = on
         case .problem(let speaker, let sentence):
             state.trackProblem[speaker] = sentence
         }
+    }
+
+    /// What one more line changes, once `MeetingLanguageWeave` has weighed it: the lines of the
+    /// reading that turned out wrong for a stretch come out, and the other reading's go in.
+    private func take(_ change: MeetingLanguageWeave.Change, in state: MeetingLiveState) {
+        guard !change.isEmpty else { return }
+        if !change.drop.isEmpty {
+            let gone = Set(change.drop)
+            state.record.lines.removeAll { gone.contains($0.id) }
+        }
+        for line in change.keep { keep(line, in: state) }
+        store.saveSoon(state.record)
     }
 
     /// One finished line, into the transcript: fillers out, breaths and echo dropped.
@@ -331,7 +329,7 @@ public final class MeetingController {
             if settings.removeFillers {
                 // "Uh" and "um" come out before the line is kept, so the notes model is not asked
                 // to read them either. A line that was nothing else is not a line.
-                line.text = FillerFilter.strip(line.text, localeIdentifier: state.record.localeIdentifier).text
+                line.text = FillerFilter.strip(line.text, localeIdentifier: line.language ?? state.record.localeIdentifier).text
                 guard !line.text.isEmpty else { return }
             }
             // A lone "." for a breath is not a line.
@@ -379,46 +377,21 @@ public final class MeetingController {
         return Settings.localeKey(identifier) == Settings.localeKey(second) ? first : second
     }
 
-    /// Look at the two readings and, once they say enough, settle which one the meeting is read
-    /// in. See `MeetingLanguageWatch`.
-    /// - Parameter atTheEnd: the recording has stopped, so whatever there is has to do.
-    private func considerLanguage(in state: MeetingLiveState, atTheEnd: Bool = false) {
-        guard let watch = languageWatch else { return }
-        let current = MeetingLanguageWatch.evidence(of: watch.current, as: state.record.localeIdentifier)
-        let other = MeetingLanguageWatch.evidence(of: watch.alternate.map(\.text), as: watch.other)
-        var verdict = MeetingLanguageWatch.verdict(current: current, other: other, atTheEnd: atTheEnd)
-        let waited = Date().timeIntervalSince(state.record.startedAt)
-        if verdict == .undecided, atTheEnd || waited > MeetingLanguageWatch.longestWatch { verdict = .keep }
-        guard verdict != .undecided else { return }
-        languageWatch = nil
+    /// The recording is over: the last stretches get their language, and the record takes the
+    /// language most of the meeting was held in. The notes' overview and the after-call pass's
+    /// main reading go by that.
+    private func settleLanguage(in state: MeetingLiveState) {
+        guard weave != nil else { return }
+        // The weave stays until the next meeting begins: a final that arrives after this still
+        // has to go by the language of its stretch.
+        take(weave!.finish(), in: state)
+        let changes = weave?.changes ?? 0
+        let languages = MeetingLanguageWeave.languages(of: state.record.lines, fallback: state.record.localeIdentifier)
         // Counts only: what was said stays out of the log.
-        Log.engine.notice("""
-            meeting language \(verdict == .change ? "changed" : "kept", privacy: .public) after \(Int(waited), privacy: .public) s: \
-            \(current.markers, privacy: .public) of \(current.words, privacy: .public) words against \
-            \(other.markers, privacy: .public) of \(other.words, privacy: .public)
-            """)
-        let recorder = self.recorder
-        guard verdict == .change else {
-            Task { await recorder?.settleLanguage(keepAlternate: false) }
-            return
-        }
-        // From here the second reading is the meeting. What the first wrote was never said, and
-        // nothing may be built on it: its lines and any pointers written from them go.
-        readingAlternate = true
-        let old = state.record.localeIdentifier
-        state.record.localeIdentifier = watch.other
-        state.record.lines = []
-        state.record.cards = []
-        state.record.notes = nil
-        state.record.summary = ""
-        state.record.summaryUpdatedAt = nil
-        state.volatile = [:]
-        echoLinesDropped = 0
-        for line in watch.alternate.sorted(by: { $0.start < $1.start }) { keep(line, in: state) }
-        state.languageNotice = MeetingLanguageWatch.notice(from: old, to: watch.other)
-        state.otherLanguageIdentifier = old
-        store.saveSoon(state.record)
-        Task { await recorder?.settleLanguage(keepAlternate: true) }
+        Log.engine.notice("meeting languages: \(languages.count, privacy: .public), \(changes, privacy: .public) changes")
+        guard let main = languages.first, Settings.localeKey(main) != Settings.localeKey(state.record.localeIdentifier) else { return }
+        state.record.localeIdentifier = main
+        state.otherLanguageIdentifier = otherLanguage(than: main)
     }
 
     // MARK: Following the call's mute
@@ -516,15 +489,15 @@ public final class MeetingController {
     @discardableResult
     private func notesStep(force: Bool) async -> Bool {
         guard let state = live, !notesInFlight else { return false }
-        // No pointers while the language is unsettled: they might be written from a reading that
-        // is about to be thrown away.
-        guard languageWatch == nil else { return false }
         if case .unavailable = state.notesStatus { return false }
         guard state.phase == .recording || state.phase == .finishing else { return false }
         let force = force || forceNotes
         let covered = state.record.cards.last?.to ?? 0
+        // Only lines whose language is settled: the newest stretch may still be swapped for the
+        // other reading, and a pointer written from it would outlive the swap.
+        let settled = weave?.settledThrough ?? .infinity
         guard let batch = policy.batch(
-            lines: state.record.lines,
+            lines: settled == .infinity ? state.record.lines : state.record.lines.filter { $0.end <= settled },
             coveredThrough: covered,
             lastCardAt: state.record.cards.last?.createdAt,
             meetingStartedAt: state.record.startedAt,
@@ -536,7 +509,8 @@ public final class MeetingController {
         notesInFlight = true
         defer { notesInFlight = false }
         state.notesStatus = .writing
-        let locale = state.record.localeIdentifier
+        // A stretch is noted in the language it was spoken in.
+        let locale = MeetingLanguageWeave.language(of: batch, fallback: state.record.localeIdentifier)
         do {
             var card = try await writer.card(
                 for: batch, earlier: state.record.cards, title: Self.notesTitle(state.record), localeIdentifier: locale,
@@ -550,7 +524,7 @@ public final class MeetingController {
             store.saveSoon(state.record)
             if !card.isEmpty {
                 do {
-                    try await buildUp(state, locale: locale)
+                    try await buildUp(state)
                 } catch let failure as MeetingNotesFailure {
                     // Only the overview can fail here, and the one before it still stands. Not a
                     // reason to stop: at the end of a meeting there may be more stretches waiting.
@@ -585,7 +559,7 @@ public final class MeetingController {
     ///
     /// Throws what the overview throws — a `MeetingNotesFailure` — after the topic and the lists
     /// are already in place, or a cancellation.
-    private func buildUp(_ state: MeetingLiveState, locale: String) async throws {
+    private func buildUp(_ state: MeetingLiveState) async throws {
         let cards = state.record.cards.filter { !$0.isEmpty }.sorted { $0.from < $1.from }
         guard let newest = cards.last else { return }
         var notes = state.record.notes ?? MeetingNotes(stage: .live)
@@ -596,8 +570,13 @@ public final class MeetingController {
         var open = notes.topics.last
         if !MeetingOutline.joinsOpenTopic(cards, lines: lines, open: open) { open = nil }
         let openCards = open.map { topic in cards.filter { $0.from >= topic.from - 0.001 && $0.id != newest.id } } ?? []
+        // A topic is written in the language of its stretch, the overview in the meeting's.
+        let fallback = state.record.localeIdentifier
+        let topicLanguage = MeetingLanguageWeave.language(
+            of: lines, from: (openCards.first ?? newest).from, to: newest.to, fallback: fallback
+        )
         guard let topic = try await writer.topic(
-            from: openCards + [newest], id: open?.id ?? UUID(), title: title, localeIdentifier: locale
+            from: openCards + [newest], id: open?.id ?? UUID(), title: title, localeIdentifier: topicLanguage
         ), live === state else { return }
         if open == nil { notes.topics.append(topic) } else { notes.topics[notes.topics.count - 1] = topic }
         notes.decisions = MeetingOutline.decisions(cards)
@@ -609,7 +588,7 @@ public final class MeetingController {
 
         let overview = try await writer.overview(
             title: title, topics: notes.topics, decisions: notes.decisions, followUps: notes.followUps,
-            localeIdentifier: locale, finished: false
+            localeIdentifier: MeetingLanguageWeave.language(of: lines, fallback: fallback), finished: false
         )
         guard live === state else { return }
         notes.overview = overview
@@ -755,8 +734,9 @@ public final class MeetingController {
             readInOtherLanguage: { [weak self] in
                 guard let self, let state = self.live, state.phase == .finished,
                       let other = self.otherLanguage(than: state.record.localeIdentifier) else { return }
-                // The after-call pass reads the recording again in the record's language and the
-                // notes are rewritten from it; what the first language made of it is dropped.
+                // The after-call pass reads the recording again with the other language as its
+                // main one, and the notes are rewritten from it; what the first made of it is
+                // dropped. Stretches the live transcript kept in the first are still read in it.
                 state.otherLanguageIdentifier = self.otherLanguage(than: other)
                 state.record.localeIdentifier = other
                 state.record.accurateLines = nil
@@ -859,9 +839,8 @@ public final class MeetingController {
         if let recorder {
             await recorder.stop()
         }
-        // A meeting that ended before the two readings said enough is decided on what there is.
         await Task.yield()
-        considerLanguage(in: state, atTheEnd: true)
+        settleLanguage(in: state)
         recorder = nil
         state.record.endedAt = Date()
         state.volatile = [:]
@@ -929,6 +908,14 @@ public final class MeetingController {
             return
         }
         let language = MeetingTool.languageCode(forLocale: record.localeIdentifier)
+        // A meeting held in two languages: the stretches the live transcript kept in the other
+        // one are read in it after the call too. Forced to one language Whisper translates the
+        // rest (RECON, "A meeting in two languages"), and it cannot find the stretches itself.
+        let other = otherLanguage(than: record.localeIdentifier)
+        let stretches = other == nil ? [] : MeetingLanguageWeave.stretches(of: record.lines, notIn: record.localeIdentifier)
+        let otherCode = other.map(MeetingTool.languageCode(forLocale:))
+        var codes = [language: record.localeIdentifier]
+        if let other, let otherCode { codes[otherCode] = other }
         accurateRunning = id
         update(id) { $0.accuratePass = .running }
         Log.engine.notice("after-call pass started; \(self.accurateQueue.count, privacy: .public) waiting")
@@ -940,12 +927,14 @@ public final class MeetingController {
             var foundLanguage: String?
             do {
                 try await MeetingRecorder.mixdown(tracks, to: mixed)
-                var read = try await tool.run(audio: mixed, language: language)
+                var read = try await tool.run(audio: mixed, language: language, stretches: stretches, otherLanguage: otherCode)
                 // Forced to the wrong language Whisper translates, fluently, and its two readers
                 // then dispute most lines (RECON, "The language of a meeting"). When the tool
                 // says so, the recording is read in the user's other language as well and the
                 // reading the readers agree on more is the one kept.
-                if read.twoReaders?.languageInDoubt == true, let other = self?.otherLanguage(than: record.localeIdentifier) {
+                // Not for a meeting whose stretches were named: its languages were found while
+                // it ran, and one language for all of it would undo that.
+                if stretches.isEmpty, read.twoReaders?.languageInDoubt == true, let other = self?.otherLanguage(than: record.localeIdentifier) {
                     Log.engine.notice("after-call pass: the readers dispute the language; reading again in the other one")
                     let again = try await tool.run(audio: mixed, language: MeetingTool.languageCode(forLocale: other))
                     if let first = read.twoReaders?.disputedShare, let second = again.twoReaders?.disputedShare, second < first {
@@ -982,7 +971,8 @@ public final class MeetingController {
                 if let foundLanguage { record.localeIdentifier = foundLanguage }
                 let lines = MeetingVoices.lines(
                     from: transcript, live: record.lines,
-                    fillersIn: fillers ? record.localeIdentifier : nil
+                    fillersIn: fillers ? record.localeIdentifier : nil,
+                    languages: foundLanguage == nil ? codes : [:]
                 )
                 if !lines.isEmpty { record.accurateLines = lines }
             }

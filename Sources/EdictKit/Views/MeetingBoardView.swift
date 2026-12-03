@@ -205,9 +205,6 @@ public struct MeetingBoardView: View {
                 out.append(.init(headline: "\(speaker.trackName) track", detail: problem))
             }
         }
-        if let notice = state.languageNotice {
-            out.append(.init(headline: "Language changed", detail: notice))
-        }
         return out
     }
 
@@ -301,9 +298,13 @@ public struct MeetingBoardView: View {
                 SilkscreenLabel(state.record.app.displayName, weight: .tiny)
                 SilkscreenLabel(MeetingDigest.startLine(state.record.startedAt), weight: .tiny)
                 // Only where there is a choice: with one language set up there is nothing to say.
+                // A meeting held in both names both, the one most of it was in first.
                 if state.otherLanguageIdentifier != nil {
-                    SilkscreenLabel(MeetingLanguageWatch.name(state.record.localeIdentifier), weight: .tiny)
-                        .accessibilityLabel("Read as \(MeetingLanguageWatch.name(state.record.localeIdentifier))")
+                    let languages = MeetingLanguageWeave.label(
+                        of: state.record.accurateLines ?? state.record.lines, fallback: state.record.localeIdentifier
+                    )
+                    SilkscreenLabel(languages, weight: .tiny)
+                        .accessibilityLabel("Read as \(languages)")
                 }
             }
         }
@@ -386,7 +387,7 @@ public struct MeetingBoardView: View {
 
                 if let other = otherLanguageToReadIn {
                     TapeButton("Read in \(MeetingLanguageWatch.name(other))", action: actions.readInOtherLanguage)
-                        .help("For a meeting written down in the wrong language. Runs the after-call pass over the recording again as \(MeetingLanguageWatch.name(other)) instead of \(MeetingLanguageWatch.name(state.record.localeIdentifier)), and rewrites the notes from it.")
+                        .help("For a meeting written down in the wrong language. Runs the after-call pass over the recording again with \(MeetingLanguageWatch.name(other)) as its main language instead of \(MeetingLanguageWatch.name(state.record.localeIdentifier)), and rewrites the notes from it.")
                 }
 
                 readOutKey

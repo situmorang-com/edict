@@ -22,6 +22,9 @@ happen.
 
 - **The language of the record is the language that was spoken.** A meeting held in Indonesian has
   an Indonesian transcript and Indonesian minutes. Nothing is translated on the way.
+- **A meeting held in two languages has a record in both**: each stretch in the language it was
+  spoken in. Read in one language throughout, the other one's stretches come out as nonsense or
+  as a translation, and both pass for a transcript.
 - **A record that does not read as the conversation is fixed first**: read again in the right
   language, and only then summarised. Signs: sentences that do not follow from one another, words
   of another language spelled by ear ("tree my car see" for "terima kasih"), a run of "yeah,
@@ -129,7 +132,9 @@ mattered, most important first. Greetings, small talk and procedure are left out
 
 ## Wording
 
-- The meeting's own language. Nothing is translated.
+- The meeting's own language. Nothing is translated. In a meeting held in two, a decision, an
+  action item and a topic's points are in the language of the words they trace to, and the
+  summary is in the language most of the meeting was held in.
 - Names, figures and dates exactly as said. A name or term the recording may have misheard is
   marked `(check)`.
 - What happened is in the past tense; a task stays still to be done ("Budi will send the
@@ -157,9 +162,10 @@ the model's instructions: evidence for decisions and action items, figures and c
 `MeetingNotesCheck`, dates in `MeetingDue`, headings and order in `MeetingMinutes`. Change a
 definition here and there, and in `docs/CONTRACTS.md` ("Meeting notes"), in one commit.
 
-**The language** is found, not assumed: while a meeting opens Edict reads it in both of the
-user's languages and keeps the reading that holds real speech (`MeetingLanguageWatch`). The
-reading that lost is dropped whole, with any pointers written from it.
+**The language** is found, not assumed, and found stretch by stretch: Edict reads the whole
+meeting in both of the user's languages and keeps, for each stretch, the reading that holds real
+speech (`MeetingLanguageWeave`). Pointers are written only from stretches whose language has
+settled, each in the language of its stretch.
 
 **Open questions** are found in code, not written by the model
 (`MeetingNotesCheck.openQuestions`). Edict lists one only where the meeting itself said the thing

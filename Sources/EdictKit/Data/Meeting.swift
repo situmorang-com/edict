@@ -101,10 +101,13 @@ public struct MeetingLine: Codable, Sendable, Hashable, Identifiable {
     /// Why this line should be checked by ear, in the after-call tool's own words ("models
     /// disagree — …"), or `nil` when nothing was raised about it.
     public var note: String?
+    /// The language the line was read in, as a locale identifier, in a meeting that was read in
+    /// two (`MeetingLanguageWeave`). `nil` means the record's own language.
+    public var language: String?
 
     public init(
         id: UUID = UUID(), speaker: MeetingSpeaker, start: TimeInterval, end: TimeInterval, text: String,
-        voice: String? = nil, note: String? = nil
+        voice: String? = nil, note: String? = nil, language: String? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -113,6 +116,7 @@ public struct MeetingLine: Codable, Sendable, Hashable, Identifiable {
         self.text = text
         self.voice = voice
         self.note = note
+        self.language = language
     }
 
     public var wordCount: Int { text.split(whereSeparator: \.isWhitespace).count }
@@ -515,8 +519,6 @@ public final class MeetingLiveState {
     public var trackProblem: [MeetingSpeaker: String]
     /// Whether Edict is recording the user's voice right now, and why not when it isn't.
     public var micStatus: MeetingMicStatus = .recording
-    /// Said once the meeting turned out to be in the user's other language and Edict changed to it.
-    public var languageNotice: String?
     /// The user's other language, when two are set up: what a finished meeting can be read again in.
     public var otherLanguageIdentifier: String?
     /// The line being played back from the recording, if any.

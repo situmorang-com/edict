@@ -146,7 +146,7 @@ public enum MeetingFixtures {
             app: .whatsapp,
             startedAt: start,
             localeIdentifier: "id-ID",
-            lines: indonesianLines,
+            lines: (indonesianLines + englishAside).sorted { $0.start < $1.start },
             cards: indonesianCards,
             summary: "Uji coba di dua cabang Jakarta sudah berjalan dan keluhan pelanggan turun sekitar sepertiga. "
                 + "Gelombang Surabaya diundur ke 12 Januari karena pembekuan akhir tahun di Northwind. "
@@ -176,9 +176,7 @@ public enum MeetingFixtures {
         state.volatile = [.others: "Kalau begitu nanti saya kabari lagi"]
         state.trackLive = [.me: true, .others: true]
         state.notesStatus = .writing
-        // The meeting this fixture shows was started in English and found to be Indonesian.
         state.otherLanguageIdentifier = "en-US"
-        state.languageNotice = MeetingLanguageWatch.notice(from: "en-US", to: "id-ID")
         return state
     }
 
@@ -444,6 +442,18 @@ public enum MeetingFixtures {
         line(.others, 9, 2, "Tolong kirimkan penawaran revisi sebelum hari Kamis."),
         line(.me, 9, 40, "Baik, akan saya kirim paling lambat Kamis."),
     ]
+
+    /// A minute in English inside the Indonesian meeting, kept in English: what a meeting held in
+    /// two languages looks like on the board.
+    static let englishAside: [MeetingLine] = [
+        line(.others, 6, 2, "Sorry to jump in from the regional office. Is the date for Surabaya confirmed now?"),
+        line(.me, 6, 15, "Yes, we just agreed on the twelfth of January, as long as the hardware can stay in the warehouse."),
+        line(.others, 6, 31, "Good, then I will tell the finance team today. Thank you."),
+    ].map { line in
+        var line = line
+        line.language = "en-US"
+        return line
+    }
 
     static let indonesianCards: [MeetingCard] = [
         MeetingCard(

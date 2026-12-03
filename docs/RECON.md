@@ -1941,7 +1941,10 @@ English call was run that way only before interjections were left out, and chang
 Both real calls open slowly, so "2 minutes" is mostly silence: on synthetic speech 32–42 s is
 enough.
 
-### How it runs
+### How it ran, for one morning
+
+Replaced the same day by reading both ways for the whole meeting ("A meeting in two languages",
+below). What this version measured still stands; what it did no longer happens.
 
 While a meeting opens, each track feeds a second analyzer in the user's other language beside its
 own (`MeetingTrack.openAlternate`). The second's finals arrive as `.alternateLine` and are shown
@@ -1991,17 +1994,168 @@ that one. READ IN … on a finished meeting does the same by hand.
   tool run by hand. Two tracks with two analyzers each, plus a dictation, at realtime on a real
   call: not run, and the processor and memory cost of the second pair was not measured.
 - **One Indonesian recording and two English ones** set every threshold here.
-- **A call in both languages.** Each reading should hold plenty and the watch stay undecided, so
-  the meeting keeps its starting language and the other language's stretches are still nonsense
-  live and translation after the call. Not measured, and not fixed: the tool's `--id` ranges are
-  not used by Edict.
-- **A meeting that changes language after the choice** is not noticed live. The after-call check
-  may catch it if most of the recording is in the other language.
+- **A call in both languages**, and one that changes language after the choice: see "A meeting in
+  two languages", which is what was built for them.
 - **The after-call second run** was exercised by running the tool both ways by hand and reading
   its verdict; the controller path that does it was not run end to end. It doubles a long pass.
 - **File import** runs the same tool and does not act on its doubt.
-- The board's language label, notice and READ IN key were rendered from fixtures, not seen in the
-  running app.
+- The board's language label and READ IN key were rendered from fixtures, not seen in the
+  running app. (The "Language changed" notice is gone: nothing is rewritten wholesale any more.)
+
+## A meeting in two languages (2026-12-03)
+
+The version above chose one language per meeting. A call that moves between Indonesian and
+English, which is most of this user's calls with a mixed room, was still read in one: the other
+language's stretches came out as nonsense live and as translation after the call.
+
+### The recording it was measured on
+
+No real call that changes language was at hand with the truth known, so one was put together:
+eight pieces cut from two private recordings, an English call and the Indonesian one, joined end
+to end. 14 min 30 s, one track, changing language seven times, with stretches of 30 s to 3 min:
+
+| 0:00 | 2:00 | 3:30 | 4:00 | 7:00 | 10:00 | 10:30 | 12:30 |
+|---|---|---|---|---|---|---|---|
+| English | Indonesian | English | Indonesian | English | Indonesian | English | Indonesian |
+
+It is real speech, but every change is a hard cut between two different calls. A real meeting
+changes in the middle of a turn, with the same voices on both sides of the change. Not measured.
+
+### What each reading holds, stretch by stretch
+
+Both analyzers over that file (`MeetingTrack`, fed at 6× realtime), function words of own language
+over words, interjections left out:
+
+| Stretch | Spoken | en-US reading | id-ID reading |
+|---|---|---|---|
+| 0:00–2:00 | English | 65 / 96 | 1 / 38 |
+| 2:00–3:30 | Indonesian | 3 / 4 | 12 / 24 |
+| 3:30–4:00 | English | 1 / 3 | 0 / 2 |
+| 4:00–7:00 | Indonesian | 37 / 70 | 118 / 170 |
+| 7:00–10:00 | English | 111 / 163 | 0 / 41 |
+| 10:00–10:30 | Indonesian | 15 / 36 | 27 / 33 |
+| 10:30–12:30 | English | 34 / 48 | 0 / 26 |
+| 12:30–14:30 | Indonesian | 22 / 41 | 78 / 113 |
+
+The two models are not alike. The Indonesian model writes almost no Indonesian function word over
+English speech (1 in 7.5 minutes). The English model does write English ones over Indonesian
+speech, about a third as many as the Indonesian model finds. Over a whole stretch the right
+reading always leads; in a single 15 seconds it does not (10 v 4 for the wrong one at 10:15,
+13 v 15 at 13:45, 3 v 0 at 5:00). So the language cannot be chosen bin by bin.
+
+### The choice: a path that pays to change
+
+`MeetingLanguageWeave` cuts the meeting into 15 s bins and takes the path through them that
+collects the most evidence, paying 6 function words for every change of language. A bin is final
+once 45 s of later speech has been heard. The settings were tried on the counts above before any
+of it was written in Swift (bins of 10, 15, 20 s; cost 4–14; delay 0–60 s):
+
+- Bins of 10 s with a cost of 6 flipped one 10 s stretch of the all-Indonesian call to English
+  (22 wrong words). 15 s bins, or a cost of 8, did not.
+- A cost of 10 or more lost the 30 s Indonesian stretch at 10:00 altogether.
+- No delay at all (10 s bins) cost two extra changes and 24 words; with 15 s bins, 30, 45 and
+  60 s gave the same word counts as choosing with the whole recording in hand.
+- 15 s / 6 / 45 s sits in the middle of the settings that all gave the same result.
+
+### What it does to real recordings
+
+`EDICT_SPEECH_TESTS=1 EDICT_LANGUAGE_AUDIO=… EDICT_LANGUAGE_TRUTH=… swift test --filter
+realRecording`, the shipped code, one run each. Words are counted in the reading that is right for
+the moment they were said: kept, kept from the wrong reading, or not kept.
+
+| Recording | Started in | Changes found | Right | Wrong | Lost | One reading alone: right / wrong / lost |
+|---|---|---|---|---|---|---|
+| The mixed one (7 changes) | en-US | 5 | 727 | 34 | 22 | 373 / 319 / 376 |
+| The mixed one | id-ID | 5 | 727 | 34 | 21 | 375 / 119 / 373 |
+| Indonesian call, first 10 min | en-US | 1 | 634 | 3 | 2 | 0 / 396 / 636 |
+| English call, 9 min | en-US | 0 | 532 | 0 | 0 | 532 / 0 / 0 |
+| English briefing, first 10 min | en-US | 0 | 1,470 | 0 | 0 | 1,470 / 0 / 0 |
+| English briefing | id-ID | 0 | 1,471 | 0 | 0 | 0 / 262 / 1,471 |
+
+The two changes it did not find are the 30 s of English at 3:30, where the English reading
+wrote three words in all. The stretches it kept on the mixed recording: English to 2:02, Indonesian 2:33–6:59, English
+7:06–9:31, Indonesian 9:30–10:13, English 10:20–11:38, Indonesian 12:06–14:30. A change is
+placed within about a bin of where it happened, and the words at the seam are where the wrong and
+lost ones are. A meeting started in the wrong language is put right in its first bin, which is
+why the last row counts no change.
+
+On synthetic speech (`say`, Samantha and Damayanti, 3 min 47 s, four stretches, 4× realtime), all
+four pairings of started-in and opens-in found the three changes, in each of two runs. Word error
+of the woven transcript 0.14–0.20, of the one reading 0.29–0.40. Of the words kept in a stretch,
+76–100% were in its language: the first three stretches whole in seven of the eight runs, the
+short last one 76–84%.
+
+### What the second reading costs
+
+Both analyzers on one track, fed at 6× realtime, sampled six times over 90 s:
+`localspeechrecognition` (the process the models run in) used 23.5 s of processor time, which is
+4% of one core at realtime for the pair. The test process added about 1%. Work on the
+Neural Engine or the GPU does not show in that figure, and memory was not measured. Since the
+second reading is this cheap it runs for the whole meeting on both tracks, and nothing is retired.
+
+### Two tracks
+
+A track's evidence in a bin is its own plus half the other side's. One side that only says "oke"
+has no function words of its own, and people answer in the language they are spoken to in. With
+its own evidence a track still goes its own way, so two sides each keeping to their own language
+are each kept in it. This is in the unit tests (`MeetingLanguageWeaveTests`) and has never met a
+real two-sided recording: every measurement above is one track.
+
+### After the call
+
+Whisper cannot find the stretches: forced to one language it translates the rest, and its
+confidence is as high translating ("The same recording, read four ways"). The live transcript can,
+so Edict hands the after-call pass the stretches it kept in the other language
+(`MeetingLanguageWeave.stretches`: lines closer than 20 s joined, 2 s of padding, eight words at
+least) and `transcribe-meeting` reads those again forced to that language (`--other`,
+`--other-language`), on large-v3 alone, and puts them in place of the base pass's lines there.
+
+The mixed recording, with the stretches the live run above kept, both ways round. Words and
+function words are counted by the language really spoken at that moment (function words from two
+short lists, one per language):
+
+| Run | Spoken Indonesian: Indonesian / English function words | Spoken English: English / Indonesian |
+|---|---|---|
+| Forced `en`, no stretches (what Edict did before) | 0 / 215 | 131 / 0 |
+| Forced `en` + three Indonesian stretches | 181 / 14 | 124 / 3 |
+| Forced `id`, no stretches | 185 / 5 | 69 / 58 |
+| Forced `id` + three English stretches | 173 / 14 | 124 / 8 |
+
+Forced to English with no stretches, seven minutes of Indonesian came back as 546 words of
+English. With the stretches, 471 of the 490 words spoken in Indonesian are in turns read as
+Indonesian and 337 of the 362 spoken in English in turns read as English; the rest sit at the
+seams. Time for 14.5 minutes of audio: base pass 5.5 min, three clips 71 s (`en` base), 52 s
+(`id` base).
+
+With stretches named, the tool leaves pieces that lie mostly inside them out of its doubt about
+the base language. Pieces are cut at pauses and not at language changes, so the doubted share
+still came to 44% on the `en` run (16% on the `id` one), close to the 50% at which Edict would
+read the whole recording again in the other language. So Edict does not act on that doubt for a
+meeting whose stretches it named.
+
+Nobody has listened to any of it against the text: the counts say which language a turn is
+written in, not whether it is what was said.
+
+### Not verified
+
+- **No live call has run this.** Files through `MeetingTrack`, and the controller by its unit
+  tests. A real call adds a second track, the echo filter, and results arriving at realtime.
+- **A real meeting that changes language.** The test recording is cut from two calls. People who
+  change language mid-sentence, or drop English terms into Indonesian, are a different thing: a
+  change shorter than about 30 s is not expected to be found, and was not tried.
+- **One language pair, one voice pair, two calls.** The cost of 6 rests on how these two models
+  misread each other's language. Another pair of languages may need another number.
+- **The seam.** Around a change, lines of both readings can overlap or leave a gap of a few
+  seconds. Not measured beyond the wrong and lost counts above.
+- **Notes for a mixed meeting.** Each pointer is asked for in the language of its stretch and the
+  overview in the meeting's main one. What the on-device model makes of a stretch that is half and
+  half was not run (`EDICT_MODEL_TESTS` was not run for this change).
+- **The after-call pass from inside Edict.** The tool was run by hand with the stretches the
+  live run found; the controller that builds its arguments has a unit test and has not run a
+  pass. The clips have one reader, so the two-reader check does not cover them.
+- **Meetings recorded before this** have no language on their lines, so their after-call pass is
+  told of no stretches. READ IN … still reads the whole recording the other way.
+- The board header naming both languages was rendered from a fixture, not seen in the running app.
 
 ## The microphone during a call that uses voice processing (2026-12-03)
 

@@ -68,6 +68,9 @@ public struct MeetingTranscript: Sendable, Hashable, Decodable {
         /// The tool's own notes on the line: "retried", "models disagree — …", "large-v2 only".
         public var flags: [String]
         public var words: [Word]
+        /// Whisper's code for the language the turn was read in ("en", "id"). `nil` from a tool
+        /// that does not say, which read everything in the one language it was given.
+        public var language: String?
 
         public init(
             start: Double,
@@ -75,7 +78,8 @@ public struct MeetingTranscript: Sendable, Hashable, Decodable {
             speaker: String?,
             text: String,
             flags: [String] = [],
-            words: [Word] = []
+            words: [Word] = [],
+            language: String? = nil
         ) {
             self.start = start
             self.end = end
@@ -83,6 +87,7 @@ public struct MeetingTranscript: Sendable, Hashable, Decodable {
             self.text = text
             self.flags = flags
             self.words = words
+            self.language = language
         }
     }
 
@@ -318,6 +323,14 @@ public struct MeetingTool: Sendable, Hashable {
         return nil
     }
 
+    /// The tool's arguments for the stretches spoken in the recording's other language. None when
+    /// there are no stretches, or when the other language is the main one.
+    static func stretchArguments(_ stretches: [ClosedRange<TimeInterval>], otherLanguage: String?, mainLanguage: String) -> [String] {
+        guard !stretches.isEmpty, let otherLanguage, otherLanguage != mainLanguage else { return [] }
+        let ranges = stretches.map { String(format: "%.1f-%.1f", $0.lowerBound, $0.upperBound) }.joined(separator: ",")
+        return ["--other-language", otherLanguage, "--other", ranges]
+    }
+
     /// Whisper's code for an Edict locale: "en-US" → "en", "id-ID" → "id".
     public static func languageCode(forLocale identifier: String) -> String {
         let language = Locale(identifier: identifier).language.languageCode?.identifier
@@ -369,9 +382,15 @@ public struct MeetingTool: Sendable, Hashable {
     /// Nothing is downloaded: the tool refuses to fetch a model unless it is passed a flag this
     /// never passes, so a missing model is a failure with the tool's own sentence about it.
     /// Cancelling the task sends the tool SIGTERM, which it answers by stopping its own children.
+    /// - Parameters:
+    ///   - language: Whisper's code for the language most of the recording is in.
+    ///   - stretches: the parts of it spoken in `otherLanguage` instead, in seconds. Each is read
+    ///     again forced to that language and takes the place of the main reading there.
     public func run(
         audio: URL,
         language: String,
+        stretches: [ClosedRange<TimeInterval>] = [],
+        otherLanguage: String? = nil,
         onStep: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> MeetingTranscript {
         // The tool writes the transcript several times over into this folder, in files this app has
@@ -391,6 +410,7 @@ public struct MeetingTool: Sendable, Hashable {
                 let process = Process()
                 process.executableURL = executable
                 process.arguments = [audio.path, "--out", folder.path, "--language", language]
+                    + Self.stretchArguments(stretches, otherLanguage: otherLanguage, mainLanguage: language)
                 process.environment = Self.childEnvironment()
                 let pipe = Pipe()
                 process.standardOutput = pipe

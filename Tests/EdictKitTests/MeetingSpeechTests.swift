@@ -187,6 +187,26 @@ private final class Collector: @unchecked Sendable {
     private(set) var volatiles = 0
     private var second: [UUID: MeetingLine] = [:]
     private var secondOrder: [UUID] = []
+    /// The two readings woven into one transcript, as the meeting controller does it.
+    private var weave: MeetingLanguageWeave?
+    private var woven: [UUID: MeetingLine] = [:]
+
+    func weave(first: String, second: String, speaker: MeetingSpeaker) {
+        lock.withLock { weave = MeetingLanguageWeave(first: first, second: second, readTwice: [speaker]) }
+    }
+
+    private func apply(_ change: MeetingLanguageWeave.Change) {
+        for id in change.drop { woven[id] = nil }
+        for line in change.keep { woven[line.id] = line }
+    }
+
+    /// The recording is over: the transcript, each stretch in its language, and how often it changed.
+    func finishWeave() -> (lines: [MeetingLine], changes: Int) {
+        lock.withLock {
+            if weave != nil { apply(weave!.finish()) }
+            return (woven.values.sorted { $0.start < $1.start }, weave?.changes ?? 0)
+        }
+    }
 
     func take(_ event: MeetingTrackEvent) {
         lock.withLock {
@@ -195,9 +215,11 @@ private final class Collector: @unchecked Sendable {
                 if byID[line.id] == nil { order.append(line.id) }
                 byID[line.id] = line
                 arrivals.append(MeetingUptimeClock.uptime())
+                if weave != nil { apply(weave!.add(line, second: false)) }
             case .alternateLine(let line):
                 if second[line.id] == nil { secondOrder.append(line.id) }
                 second[line.id] = line
+                if weave != nil { apply(weave!.add(line, second: true)) }
             case .volatile:
                 volatiles += 1
             case .live, .problem, .alternateVolatile:
@@ -556,7 +578,7 @@ struct MeetingSpeechTests {
 
 // MARK: - The language of a meeting
 
-@Suite("Meeting language — the opening read in two languages",
+@Suite("Meeting language — a meeting read in two languages",
        .enabled(if: ProcessInfo.processInfo.environment["EDICT_SPEECH_TESTS"] == "1"),
        .serialized)
 struct MeetingLanguageSpeechTests {
@@ -565,23 +587,26 @@ struct MeetingLanguageSpeechTests {
         MeetingLanguageWatch.evidence(of: lines.map(\.text), as: locale)
     }
 
-    /// A track opened in `started`, read in `other` as well, fed speech in `spoken`.
-    @Test("A meeting opened in the wrong language is found out, and one opened in the right one is kept", arguments: [
-        ["en-US", "id-ID", "id-ID"], ["en-US", "id-ID", "en-US"], ["id-ID", "en-US", "en-US"], ["id-ID", "en-US", "id-ID"],
+    /// A track opened in `started` and read in `other` as well, fed a meeting that opens in
+    /// `opens`, moves to the other language, and moves back and forth once more.
+    @Test("A meeting that moves between two languages is written in both", arguments: [
+        ["en-US", "id-ID", "en-US"], ["en-US", "id-ID", "id-ID"], ["id-ID", "en-US", "en-US"], ["id-ID", "en-US", "id-ID"],
     ])
-    func wrongLanguage(_ languages: [String]) async throws {
-        let (started, other, spoken) = (languages[0], languages[1], languages[2])
+    func mixedMeeting(_ languages: [String]) async throws {
+        let (started, other, opens) = (languages[0], languages[1], languages[2])
         guard await modelsInstalled(started), await modelsInstalled(other) else {
             print("[meeting language] \(started)/\(other): models not installed, skipped")
             return
         }
         let directory = try scratch()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let rendered = try synthesise(spoken, into: directory)
+        let then = opens == started ? other : started
+        let a = try synthesise(opens, into: directory), b = try synthesise(then, into: directory)
 
         let engine = SpeechEngine()
         try await engine.prepare(localeIdentifier: started)
         let collector = Collector()
+        collector.weave(first: started, second: other, speaker: .others)
         let resolution = await engine.resolveImportPass(preferGeneral: true, localeIdentifier: started)
         let pass = try #require(resolution.pass, "\(resolution.reason ?? "")")
         let format = try #require(await engine.bestAudioFormat(for: pass))
@@ -595,43 +620,52 @@ struct MeetingLanguageSpeechTests {
         try await track.openAlternate(module: second.module, locale: Locale(identifier: second.canonicalIdentifier))
         #expect(track.reading == .both)
 
-        // The first three paragraphs side by side, then the choice, then the rest.
-        let opening: [Piece] = [.audio(0, rendered[0].url), .gap(1), .audio(1, rendered[1].url), .gap(1), .audio(2, rendered[2].url), .gap(2)]
-        let spans = try await feed(opening, startAt: 0, speed: 4) { track.append($0, meetingSeconds: $1) }
-        try await Task.sleep(for: .seconds(3))
-        let current = evidence(collector.lines, as: started), alternate = evidence(collector.alternateLines, as: other)
-        let verdict = MeetingLanguageWatch.verdict(current: current, other: alternate)
-        print("""
-            [meeting language] started \(started), spoken \(spoken), \(f(spans.last?.end ?? 0, 0)) s of audio: \
-            \(started) reading \(current.markers) markers of \(current.words) words, \
-            \(other) reading \(alternate.markers) of \(alternate.words) → \(verdict)
-            """)
-        #expect(verdict == (spoken == started ? .keep : .change))
-
-        let linesBefore = collector.lines.count, alternateBefore = collector.alternateLines.count
-        await track.settle(keepAlternate: verdict == .change)
-        #expect(track.reading == (verdict == .change ? .alternate : .main))
-        let rest = try await feed([.audio(3, rendered[3].url), .gap(1), .audio(4, rendered[4].url)], startAt: (spans.last?.end ?? 0) + 2, speed: 4) {
-            track.append($0, meetingSeconds: $1)
+        // Four stretches: every paragraph of the first language, every one of the second, then
+        // three of each again.
+        let stretches: [(language: String, said: [Rendered])] = [
+            (opens, a), (then, b), (opens, Array(a.prefix(3))), (then, Array(b.prefix(3))),
+        ]
+        var plan: [Piece] = []
+        var owner: [Int: Int] = [:]
+        var texts: [String] = []
+        for (index, stretch) in stretches.enumerated() {
+            for rendered in stretch.said {
+                owner[texts.count] = index
+                plan += [.audio(texts.count, rendered.url), .gap(1)]
+                texts.append(rendered.text)
+            }
         }
+        let spans = try await feed(plan, startAt: 0, speed: 4) { track.append($0, meetingSeconds: $1) }
         _ = await track.finish()
-        let after = verdict == .change ? Array(collector.alternateLines.dropFirst(alternateBefore)) : Array(collector.lines.dropFirst(linesBefore))
-        let silent = verdict == .change ? collector.lines.count - linesBefore : collector.alternateLines.count - alternateBefore
-        let heard = after.filter { $0.start >= rest[0].start - 1 }.map(\.text).joined(separator: " ")
-        let truth = rendered[3].text + " " + rendered[4].text
-        print("[meeting language]   after the choice: \(after.count) lines, word error \(f(wordError(heard, against: truth))), the dropped reading wrote \(silent)")
-        #expect(wordError(heard, against: truth) < 0.3)
-        // The reading that lost says nothing more.
-        #expect(silent == 0)
-        // And the winner's lines sit on the meeting's clock, wherever its own analyzer started.
-        // (A final for the opening can still arrive after the choice, so only the end is bounded.)
-        #expect(after.allSatisfy { $0.end <= (rest.last?.end ?? 0) + 2 })
-        #expect(after.contains { $0.start >= rest[0].start - 1 })
+        let (woven, changes) = collector.finishWeave()
+
+        let truth = texts.joined(separator: " ")
+        let wovenError = wordError(woven.map(\.text).joined(separator: " "), against: truth)
+        let oneError = wordError(collector.lines.map(\.text).joined(separator: " "), against: truth)
+        var rows: [String] = []
+        for (index, stretch) in stretches.enumerated() {
+            let own = spans.filter { owner[$0.paragraph] == index }
+            guard let from = own.first?.start, let to = own.last?.end else { continue }
+            let inside = woven.filter { ($0.start + $0.end) / 2 >= from && ($0.start + $0.end) / 2 < to }
+            let right = inside.filter { $0.language == stretch.language }.reduce(0) { $0 + $1.wordCount }
+            let all = inside.reduce(0) { $0 + $1.wordCount }
+            rows.append("\(f(from, 0))–\(f(to, 0)) s \(stretch.language): \(right) of \(all) words kept in it")
+            // Most of every stretch is in the language it was spoken in.
+            #expect(Double(right) >= 0.7 * Double(max(all, 1)), "\(stretch.language) stretch \(index)")
+        }
+        print("""
+            [meeting language] started \(started), opens in \(opens): \(changes) changes; word error woven \(f(wovenError)), \
+            one reading \(f(oneError)) | \(rows.joined(separator: " | "))
+            """)
+        // Measured 2026-12-03: 0.14–0.20 woven against 0.29–0.40 for the one reading.
+        #expect(wovenError < 0.25)
+        #expect(wovenError < oneError - 0.05)
     }
 
     /// `EDICT_LANGUAGE_AUDIO=<file>:<started>:<other>` reads a private recording both ways and
-    /// prints how the evidence grew, by the minute. Nothing of what was said is printed.
-    @Test("How fast the two readings of a real recording part")
+    /// prints how the evidence grew and which stretches were kept in which language. Nothing of
+    /// what was said is printed.
+    @Test("Which language each stretch of a real recording is kept in")
     func realRecording() async throws {
         guard let spec = ProcessInfo.processInfo.environment["EDICT_LANGUAGE_AUDIO"] else { return }
         let parts = spec.split(separator: ":").map(String.init)
@@ -639,6 +673,7 @@ struct MeetingLanguageSpeechTests {
         let engine = SpeechEngine()
         try await engine.prepare(localeIdentifier: started)
         let collector = Collector()
+        collector.weave(first: started, second: other, speaker: .others)
         let pass = try #require(await engine.resolveImportPass(preferGeneral: true, localeIdentifier: started).pass)
         let format = try #require(await engine.bestAudioFormat(for: pass))
         let track = try await MeetingTrack.open(
@@ -649,18 +684,61 @@ struct MeetingLanguageSpeechTests {
         try await track.openAlternate(module: second.module, locale: Locale(identifier: second.canonicalIdentifier))
         _ = try await feed([.audio(0, URL(fileURLWithPath: path))], startAt: 0, speed: 6) { track.append($0, meetingSeconds: $1) }
         _ = await track.finish()
-        var decidedAt: Double?
+        let (woven, changes) = collector.finishWeave()
         var row: [String] = []
-        for minute in stride(from: 0.5, through: 10, by: 0.5) {
+        for minute in stride(from: 1.0, through: 10, by: 1) {
             let end = minute * 60
             let current = evidence(collector.lines.filter { $0.end <= end }, as: started)
             let alternate = evidence(collector.alternateLines.filter { $0.end <= end }, as: other)
-            let verdict = MeetingLanguageWatch.verdict(current: current, other: alternate)
-            if decidedAt == nil, verdict != .undecided { decidedAt = minute }
-            row.append("\(f(minute, 1)):\(current.markers)/\(current.words) v \(alternate.markers)/\(alternate.words) \(verdict)")
+            row.append("\(f(minute, 0)):\(current.markers)/\(current.words) v \(alternate.markers)/\(alternate.words)")
         }
-        print("[meeting language] real recording, started \(started), other \(other): decided at minute \(decidedAt.map { f($0, 1) } ?? "never")")
-        print("[meeting language]   " + row.joined(separator: " | "))
+        // The stretches the woven transcript is made of: times and languages, no words.
+        var stretches: [(language: String, from: Double, to: Double, words: Int)] = []
+        for line in woven {
+            let language = line.language ?? started
+            if let last = stretches.last, last.language == language {
+                stretches[stretches.count - 1].to = line.end
+                stretches[stretches.count - 1].words += line.wordCount
+            } else {
+                stretches.append((language, line.start, line.end, line.wordCount))
+            }
+        }
+        print("[meeting language] real recording, started \(started), other \(other): \(changes) changes, \(woven.count) lines kept")
+        print("[meeting language]   markers/words by minute: " + row.joined(separator: " | "))
+        print("[meeting language]   " + stretches.map { "\(f($0.from, 0))–\(f($0.to, 0)) s \($0.language) \($0.words) words" }.joined(separator: " | "))
+        // `EDICT_LANGUAGE_TRUTH=0-120:en-US,120-210:id-ID`: which language was really spoken when,
+        // for a recording put together from known pieces. Words kept in the right reading,
+        // words kept from the wrong one, and words the right reading had that were not kept.
+        if let spec = ProcessInfo.processInfo.environment["EDICT_LANGUAGE_TRUTH"] {
+            let truth: [(from: Double, to: Double, language: String)] = spec.split(separator: ",").compactMap { part in
+                let halves = part.split(separator: ":"), ends = halves.first?.split(separator: "-") ?? []
+                guard halves.count == 2, ends.count == 2, let from = Double(ends[0]), let to = Double(ends[1]) else { return nil }
+                return (from, to, String(halves[1]))
+            }
+            func spoken(_ line: MeetingLine) -> String? {
+                let middle = (line.start + line.end) / 2
+                return truth.first { middle >= $0.from && middle < $0.to }?.language
+            }
+            let right = woven.filter { spoken($0) == ($0.language ?? started) }.reduce(0) { $0 + $1.wordCount }
+            let kept = woven.reduce(0) { $0 + $1.wordCount }
+            let there = collector.lines.filter { spoken($0) == started }.reduce(0) { $0 + $1.wordCount }
+                + collector.alternateLines.filter { spoken($0) == other }.reduce(0) { $0 + $1.wordCount }
+            let oneReading = collector.lines.filter { spoken($0) == started }.reduce(0) { $0 + $1.wordCount }
+            let oneWrong = collector.lines.reduce(0) { $0 + $1.wordCount } - oneReading
+            print("[meeting language]   against the truth: \(right) words right, \(kept - right) wrong, \(there - right) lost; one reading alone \(oneReading) right, \(oneWrong) wrong, \(there - oneReading) lost")
+        }
+        // `EDICT_LANGUAGE_DUMP=<file>`: every line of both readings as times and counts, for
+        // working out where a recording changes language. No words.
+        if let dump = ProcessInfo.processInfo.environment["EDICT_LANGUAGE_DUMP"] {
+            func rows(_ lines: [MeetingLine], _ reading: String, _ locale: String) -> [[String: Any]] {
+                lines.map { line in
+                    let found = evidence([line], as: locale)
+                    return ["reading": reading, "start": line.start, "end": line.end, "words": found.words, "markers": found.markers]
+                }
+            }
+            let all = rows(collector.lines, "main", started) + rows(collector.alternateLines, "alternate", other)
+            try JSONSerialization.data(withJSONObject: all).write(to: URL(fileURLWithPath: dump))
+        }
     }
 }
 

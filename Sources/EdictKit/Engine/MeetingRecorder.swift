@@ -50,11 +50,9 @@ public enum MeetingTrackEvent: Sendable, Hashable {
     case live(MeetingSpeaker, Bool)
     /// A sentence for the UI about one track, or nil to clear it.
     case problem(MeetingSpeaker, String?)
-    /// A final result of the second reading, in the meeting's other language
-    /// (`MeetingLanguageWatch`). The owner decides what it is: nothing to show while the two
-    /// readings run side by side, a line of the transcript once that reading has won. Kept apart
-    /// from `.line` for good, so a result in flight when the choice is made cannot be mistaken
-    /// for the other reading's.
+    /// A final result of the second reading, in the user's other language. The owner decides,
+    /// stretch by stretch, which reading is the transcript (`MeetingLanguageWeave`). Kept apart
+    /// from `.line` for good, so a result can never be mistaken for the other reading's.
     case alternateLine(MeetingLine)
     /// The second reading's provisional tail, as `.volatile` is the first's.
     case alternateVolatile(MeetingSpeaker, String)
@@ -436,18 +434,20 @@ final class MeetingTrack: @unchecked Sendable {
         var volatileShown = false
         /// The last few finals' ranges and the ids they were delivered under, for replacement.
         var recentFinals: [(range: CMTimeRange, id: UUID)] = []
-        /// Which analyzers are being fed and believed.
+        /// Which analyzers are being fed.
         var reading = Reading.main
+        var alternateVolatileShown = false
         /// The track's analyzer time at which the second reading began: its own clock starts at
         /// zero there.
         var alternateOffset = 0.0
         var alternateFinals: [(range: CMTimeRange, id: UUID)] = []
     }
 
-    /// A track is read by its own analyzer, by two side by side while the meeting's language is
-    /// being settled, or by the second alone once that one has won.
+    /// A track is read by its own analyzer, or by two side by side for the whole meeting when
+    /// the user has a second language: which reading a stretch is kept in is the owner's choice
+    /// (`MeetingLanguageWeave`), made line by line, so neither analyzer is ever retired.
     enum Reading: Sendable, Hashable {
-        case main, both, alternate
+        case main, both
     }
 
     /// The second reading: the same audio through an analyzer in the meeting's other language.
@@ -591,14 +591,11 @@ final class MeetingTrack: @unchecked Sendable {
         shared.withLock { $0.open = false }
         await onQueue { self.flushStaged() }
         if let endWall { await onQueue { self.writer?.padToEnd(wall: endWall) } }
-        // An analyzer that was retired when the other reading won is already finished.
-        if shared.withLock({ $0.reading }) != .alternate {
-            continuation.finish()
-            do {
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
-            } catch {
-                Log.stt.error("meeting track \(self.speaker.rawValue, privacy: .public) finalize failed: \(String(describing: error), privacy: .public)")
-            }
+        continuation.finish()
+        do {
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+        } catch {
+            Log.stt.error("meeting track \(self.speaker.rawValue, privacy: .public) finalize failed: \(String(describing: error), privacy: .public)")
         }
         await drainResults()
         if let second = alternate.withLock({ $0 }) {
@@ -640,8 +637,8 @@ final class MeetingTrack: @unchecked Sendable {
 
     // MARK: The second reading
 
-    /// Start reading the same audio in a second language, beside the first. Its finals arrive as
-    /// `.alternateLine` and nothing else of it is reported until `settle(keepAlternate: true)`.
+    /// Start reading the same audio in a second language, beside the first, until the track
+    /// ends. Its results arrive as `.alternateLine` and `.alternateVolatile`.
     ///
     /// The second analyzer takes the track's own format: the caller checks that the two modules
     /// agree on it, because one chunker feeds both.
@@ -676,27 +673,6 @@ final class MeetingTrack: @unchecked Sendable {
             meeting track \(self.speaker.rawValue, privacy: .public) second reading open: \
             \(module.rawValue, privacy: .public) \(locale.identifier, privacy: .public)
             """)
-    }
-
-    /// End the side-by-side reading. Keeping the second retires the first analyzer: from here the
-    /// second one's results are the track's lines. Dropping it leaves the track as it was opened.
-    func settle(keepAlternate: Bool) async {
-        guard shared.withLock({ $0.reading == .both }) else { return }
-        if keepAlternate {
-            // On the queue, so the switch falls between two chunks and neither analyzer is left
-            // holding half of one.
-            await onQueue { self.shared.withLock { $0.reading = .alternate } }
-            clearVolatile()
-            continuation.finish()
-            await analyzer.cancelAndFinishNow()
-            await drainResults()
-        } else {
-            await onQueue { self.shared.withLock { $0.reading = .main } }
-            guard let second = alternate.withLock({ value -> Alternate? in defer { value = nil }; return value }) else { return }
-            second.continuation.finish()
-            await second.analyzer.cancelAndFinishNow()
-            _ = try? await second.results?.value
-        }
     }
 
     var reading: Reading { shared.withLock { $0.reading } }
@@ -746,7 +722,7 @@ final class MeetingTrack: @unchecked Sendable {
             let second = alternate.withLock { $0?.continuation }
             second?.yield(AnalyzerInput(buffer: copy))
         }
-        if reading != .alternate { continuation.yield(AnalyzerInput(buffer: chunk)) }
+        continuation.yield(AnalyzerInput(buffer: chunk))
     }
 
     private func finalStats() -> MeetingTrackStats {
@@ -786,24 +762,25 @@ final class MeetingTrack: @unchecked Sendable {
         let spoken = isFinal ? Self.spokenSpan(of: text) : nil
         var events: [MeetingTrackEvent] = []
         shared.withLock { state in
-            // Whose results these are: the track's own, the second reading's while it only
-            // listens in, or nobody's — the first analyzer after the second has taken over, and
-            // the second after it was dropped.
-            let listeningIn = alternate && state.reading == .both
-            if alternate ? state.reading == .main : state.reading == .alternate { return }
+            // The track's statistics describe its own analyzer; the second reading only adds
+            // its lines.
+            let listeningIn = alternate
             func tail(_ text: String) -> MeetingTrackEvent { alternate ? .alternateVolatile(speaker, text) : .volatile(speaker, text) }
             // The second analyzer's clock starts where it was opened.
             let offset = alternate ? state.alternateOffset : 0
             let fed = Double(state.stats.framesFed) / rate - offset
             guard isFinal else {
-                guard !listeningIn else { return }
-                state.stats.volatiles += 1
-                state.volatileShown = !trimmed.isEmpty
+                if alternate {
+                    state.alternateVolatileShown = !trimmed.isEmpty
+                } else {
+                    state.stats.volatiles += 1
+                    state.volatileShown = !trimmed.isEmpty
+                }
                 events.append(tail(trimmed))
                 return
             }
-            if state.volatileShown, !listeningIn {
-                state.volatileShown = false
+            if alternate ? state.alternateVolatileShown : state.volatileShown {
+                if alternate { state.alternateVolatileShown = false } else { state.volatileShown = false }
                 events.append(tail(""))
             }
             guard !trimmed.isEmpty else {
@@ -1014,11 +991,11 @@ public actor MeetingRecorder {
 
     private let engine: SpeechEngine
     private let localeIdentifier: String
-    /// The user's other language, read beside `localeIdentifier` while the meeting opens. `nil`
-    /// when there is none to compare with.
+    /// The user's other language, read beside `localeIdentifier` for the whole meeting. `nil`
+    /// when there is none.
     private let alternateLocaleIdentifier: String?
-    /// Whether any track has a second reading running.
-    public private(set) var readingBoth = false
+    /// The tracks that have a second reading running.
+    public private(set) var readTwice: Set<MeetingSpeaker> = []
     private let callSource: CallAudioTap.Source
     private let folder: URL
     private let clock: MeetingUptimeClock
@@ -1054,8 +1031,8 @@ public actor MeetingRecorder {
     /// - Parameter echoCancellation: run the microphone through Apple's voice processing, so a user
     ///   on speakers does not have the others' voices transcribed as their own. Off by default and
     ///   unmeasured; see `MeetingMicrophone.start`.
-    /// - Parameter alternateLocaleIdentifier: a second language to read the opening in as well,
-    ///   so `MeetingLanguageWatch` can tell which one the meeting is in.
+    /// - Parameter alternateLocaleIdentifier: a second language to read every track in as well,
+    ///   so `MeetingLanguageWeave` can keep each stretch in the language it was spoken in.
     public init(
         engine: SpeechEngine, localeIdentifier: String, alternateLocaleIdentifier: String? = nil,
         callSource: CallAudioTap.Source, folder: URL,
@@ -1145,25 +1122,14 @@ public actor MeetingRecorder {
             return
         }
         let locale = Locale(identifier: pass.canonicalIdentifier)
-        for track in tracks.values {
+        for (speaker, track) in tracks {
             do {
                 try await track.openAlternate(module: pass.module, locale: locale)
-                readingBoth = true
+                readTwice.insert(speaker)
             } catch {
                 Log.audio.error("meeting: second reading did not start: \(String(describing: error), privacy: .public)")
             }
         }
-    }
-
-    /// End the side-by-side reading on every track: the second language takes over, or is dropped.
-    public func settleLanguage(keepAlternate: Bool) async {
-        guard readingBoth else { return }
-        readingBoth = false
-        // After `stop` both analyzers have finished and there is nothing left to retire: the
-        // owner already has every line of both readings and keeps the one it chose.
-        guard !stopped else { return }
-        for track in tracks.values { await track.settle(keepAlternate: keepAlternate) }
-        Log.audio.notice("meeting language settled: \(keepAlternate ? "the second reading took over" : "kept", privacy: .public)")
     }
 
     /// Stop feeding and writing. The microphone and the tap are closed, so the menu-bar indicators

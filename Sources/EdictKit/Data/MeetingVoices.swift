@@ -56,9 +56,14 @@ public enum MeetingVoices {
 
     /// The tool's turns as meeting lines, in time order.
     ///
-    /// - Parameter fillersIn: a locale to take hesitation sounds out in, or `nil` to leave them.
+    /// - Parameters:
+    ///   - fillersIn: a locale to take hesitation sounds out in, or `nil` to leave them.
+    ///   - languages: the locale each of the tool's language codes stands for, for a recording
+    ///     read in two. A turn in one of them carries that locale and has its fillers taken out
+    ///     in it.
     public static func lines(
-        from transcript: MeetingTranscript, live: [MeetingLine], fillersIn localeIdentifier: String? = nil
+        from transcript: MeetingTranscript, live: [MeetingLine], fillersIn localeIdentifier: String? = nil,
+        languages: [String: String] = [:]
     ) -> [MeetingLine] {
         let mine = mine(turns: transcript.lines, live: live)
         let mineLive = live.filter { $0.speaker == .me }
@@ -66,7 +71,8 @@ public enum MeetingVoices {
         var out: [MeetingLine] = []
         for turn in transcript.lines {
             var text = withoutMarkers(turn.text)
-            if let localeIdentifier { text = FillerFilter.strip(text, localeIdentifier: localeIdentifier).text }
+            let language = turn.language.flatMap { languages[$0] }
+            if let localeIdentifier { text = FillerFilter.strip(text, localeIdentifier: language ?? localeIdentifier).text }
             guard !text.isEmpty else { continue }
 
             let speaker: MeetingSpeaker
@@ -79,7 +85,7 @@ public enum MeetingVoices {
             }
             out.append(MeetingLine(
                 speaker: speaker, start: turn.start, end: turn.end, text: text,
-                voice: turn.speaker, note: note(from: turn.flags)
+                voice: turn.speaker, note: note(from: turn.flags), language: language
             ))
         }
         return out.sorted { $0.start < $1.start }

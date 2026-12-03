@@ -440,8 +440,10 @@ public actor MeetingNotesWriter {
             try Task.checkCancellation()
             progress(index, stretches.count)
             do {
+                // Each stretch in the language it was spoken in, for a meeting held in two.
                 cards.append(try await card(
-                    for: stretch, earlier: cards, title: title, localeIdentifier: localeIdentifier, sidesKnown: sidesKnown
+                    for: stretch, earlier: cards, title: title,
+                    localeIdentifier: MeetingLanguageWeave.language(of: stretch, fallback: localeIdentifier), sidesKnown: sidesKnown
                 ))
             } catch is CancellationError {
                 throw CancellationError()
@@ -491,7 +493,10 @@ public actor MeetingNotesWriter {
             guard let first = group.first, let last = group.last else { continue }
             if let kept = reusing.first(where: { abs($0.from - first.from) < 0.01 && abs($0.to - last.to) < 0.01 && !$0.points.isEmpty }) {
                 topics.append(kept)
-            } else if let written = try await topic(from: group, title: title, localeIdentifier: localeIdentifier) {
+            } else if let written = try await topic(
+                from: group, title: title,
+                localeIdentifier: MeetingLanguageWeave.language(of: lines, from: first.from, to: last.to, fallback: localeIdentifier)
+            ) {
                 topics.append(written)
             }
         }

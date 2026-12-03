@@ -559,26 +559,34 @@ written for any agent that writes minutes, and Edict is one implementation of it
 - **The standard and the code change together.** A definition edited in the skill and not in
   `MeetingNotesCheck`, or the other way round, is a bug in whichever was left.
 
-**The language of a meeting** (2026-12-03). `Data/MeetingLanguageWatch.swift` is **data** and pure.
-A meeting opens being read twice, in the language it started in and in the user's other one, until
-the watch says which it is (RECON, "The language of a meeting"). Five rules hold:
+**The language of a meeting** (2026-12-03). `Data/MeetingLanguageWatch.swift` (what a reading
+amounts to) and `Data/MeetingLanguageWeave.swift` (which reading each stretch is kept in) are
+**data** and pure. With two languages set up, every track is read in both for the whole meeting
+(RECON, "The language of a meeting" and "A meeting in two languages"). Seven rules hold:
 
 - **The language is found by reading, never assumed.** Neither speech model can be asked, and a
-  model reading the wrong language writes fluent nonsense. The verdict compares how many function
+  model reading the wrong language writes fluent nonsense. What is compared is how many function
   words each reading holds in its own language; `LanguageScorer`'s share cannot tell the two apart
   and is not used for this.
 - **A result says which reading it came from, for good.** `.line` and `.volatile` are the first
-  analyzer's, `.alternateLine` and `.alternateVolatile` the second's, before and after the choice.
-  `MeetingController` alone decides which of them is the transcript (`readingAlternate`); a track
-  never relabels, so a result in flight when the choice is made cannot land in the wrong one.
-- **Nothing is built on a reading that lost.** On a change the first reading's lines, pointers,
-  notes and summary are dropped and the transcript is the second's from the start. No pointers are
-  written while the watch is undecided.
-- **`MeetingRecord.localeIdentifier` is the language the meeting was found to be in.** The notes
-  and the after-call pass follow it. READ IN … on a finished meeting changes it and runs the
-  after-call pass again.
-- **Counts in the log, never words.** The watch logs how many markers and words each reading
-  held, and nothing of what they were.
+  analyzer's, `.alternateLine` and `.alternateVolatile` the second's, from the first second to the
+  last. A track never relabels a result and never retires an analyzer. `MeetingController` alone
+  decides which of them is the transcript, by asking its `MeetingLanguageWeave`.
+- **A line says what language it is in.** `MeetingLine.language` is set on every line of a meeting
+  read twice, live and after the call. `nil` means the record's language, which is every line
+  saved before this.
+- **Nothing is built on a stretch whose language is not settled.** The newest lines can still be
+  swapped for the other reading's; the notes loop is given only lines that end before
+  `settledThrough`. A line older than that is never taken back.
+- **`MeetingRecord.localeIdentifier` is the language most of the meeting was held in**, set when
+  the recording stops. A pointer and a topic are written in the language of their own stretch; the
+  overview, and anything that needs one language for the meeting, goes by the record's.
+- **The after-call pass is told where the other language is.** Whisper forced to one language
+  translates the rest and cannot find the stretches itself, so the stretches the live transcript
+  kept in the other language (`MeetingLanguageWeave.stretches`) go to the tool as `--other`, and
+  its turns come back saying which language each is in. READ IN … on a finished meeting makes the
+  other language the main one and runs the pass again.
+- **Counts in the log, never words.** How many languages a meeting held and how often it changed.
 
 **Capture and the after-call pass** (2026-12-03). `Engine/ChannelFold.swift` is **engine**. Four
 rules, each bought with a lost recording (RECON, "The microphone during a call that uses voice

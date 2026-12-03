@@ -2,34 +2,8 @@ import Foundation
 import Testing
 @testable import EdictKit
 
-@Suite("Meeting language — which of two readings of an opening to believe")
+@Suite("Meeting language — what a reading amounts to in its own language")
 struct MeetingLanguageWatchTests {
-
-    private typealias Evidence = MeetingLanguageWatch.Evidence
-
-    @Test("The reading with far more of its own function words is the meeting's language")
-    func verdict() {
-        // The figures are the ones measured on real calls (RECON, "The language of a meeting").
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 16, markers: 9), other: Evidence(words: 65, markers: 44)) == .change)
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 95, markers: 63), other: Evidence(words: 39, markers: 0)) == .keep)
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 64, markers: 46), other: Evidence(words: 15, markers: 8)) == .keep)
-    }
-
-    @Test("Too little said, or two readings that are both real, decide nothing")
-    func undecided() {
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 6, markers: 4), other: Evidence(words: 27, markers: 13)) == .undecided)
-        // A call in both languages: each reading holds plenty.
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 200, markers: 120), other: Evidence(words: 180, markers: 100)) == .undecided)
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(), other: Evidence()) == .undecided)
-    }
-
-    @Test("A meeting that ends early is decided on less")
-    func atTheEnd() {
-        let current = Evidence(words: 6, markers: 4), other = Evidence(words: 27, markers: 13)
-        #expect(MeetingLanguageWatch.verdict(current: current, other: other) == .undecided)
-        #expect(MeetingLanguageWatch.verdict(current: current, other: other, atTheEnd: true) == .change)
-        #expect(MeetingLanguageWatch.verdict(current: Evidence(words: 3, markers: 2), other: Evidence(words: 9, markers: 6), atTheEnd: true) == .undecided)
-    }
 
     @Test("Words that answer in any language are not evidence of one")
     func interjections() {
@@ -63,11 +37,9 @@ struct MeetingLanguageWatchTests {
         #expect(older.disputedShare == nil)
     }
 
-    @Test("The notice names both languages")
-    func notice() {
+    @Test("A language is named in English, as the rest of the board is")
+    func names() {
         #expect(MeetingLanguageWatch.name("id-ID") == "Indonesian")
         #expect(MeetingLanguageWatch.name("en-US") == "English")
-        #expect(MeetingLanguageWatch.notice(from: "en-US", to: "id-ID")
-            == "Edict started this meeting in English, heard Indonesian and changed to it. The transcript was written again from the start.")
     }
 }
