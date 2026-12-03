@@ -13,6 +13,23 @@ Minutes give someone who was not there the **outcome** of a meeting: what was se
 what by when, and what is still open. Every line is **as said**: it traces to words in the
 meeting, and a line with no words behind it is left out.
 
+## Before anything is written: is the record what was said?
+
+Minutes are only as true as the record under them, and a record can be fluent and wrong. A speech
+model handed the wrong language does not fail. It writes nonsense in the language it was built
+for, or a clean translation, and minutes written from either describe a meeting that did not
+happen.
+
+- **The language of the record is the language that was spoken.** A meeting held in Indonesian has
+  an Indonesian transcript and Indonesian minutes. Nothing is translated on the way.
+- **A record that does not read as the conversation is fixed first**: read again in the right
+  language, and only then summarised. Signs: sentences that do not follow from one another, words
+  of another language spelled by ear ("tree my car see" for "terima kasih"), a run of "yeah,
+  yeah" where people were plainly talking, or a second reading of the same audio that says
+  something else.
+- **If it cannot be fixed, the minutes say so** in the header's remarks, and hold no decisions or
+  action items: those need words that were said.
+
 ## Layout
 
 These sections, in this order, under these headings. A section with nothing in it stays and says
@@ -139,6 +156,10 @@ Edict's on-device notes follow this standard, and the definitions are enforced i
 the model's instructions: evidence for decisions and action items, figures and commands in
 `MeetingNotesCheck`, dates in `MeetingDue`, headings and order in `MeetingMinutes`. Change a
 definition here and there, and in `docs/CONTRACTS.md` ("Meeting notes"), in one commit.
+
+**The language** is found, not assumed: while a meeting opens Edict reads it in both of the
+user's languages and keeps the reading that holds real speech (`MeetingLanguageWatch`). The
+reading that lost is dropped whole, with any pointers written from it.
 
 **Open questions** are found in code, not written by the model
 (`MeetingNotesCheck.openQuestions`). Edict lists one only where the meeting itself said the thing

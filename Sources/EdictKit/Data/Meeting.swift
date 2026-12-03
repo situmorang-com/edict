@@ -515,6 +515,10 @@ public final class MeetingLiveState {
     public var trackProblem: [MeetingSpeaker: String]
     /// Whether Edict is recording the user's voice right now, and why not when it isn't.
     public var micStatus: MeetingMicStatus = .recording
+    /// Said once the meeting turned out to be in the user's other language and Edict changed to it.
+    public var languageNotice: String?
+    /// The user's other language, when two are set up: what a finished meeting can be read again in.
+    public var otherLanguageIdentifier: String?
     /// The line being played back from the recording, if any.
     public var playingLineID: UUID?
 
@@ -557,6 +561,9 @@ public struct MeetingBoardActions {
     public var rewriteNotes: @MainActor () -> Void
     /// Run the after-call pass for a finished meeting that has no accurate transcript.
     public var transcribeAgain: @MainActor () -> Void
+    /// Read a finished meeting's recording again in the user's other language, for a meeting that
+    /// was written down in the wrong one.
+    public var readInOtherLanguage: @MainActor () -> Void
 
     public init(
         stop: @escaping @MainActor () -> Void = {},
@@ -571,8 +578,10 @@ public struct MeetingBoardActions {
         setVoiceMine: @escaping @MainActor (String, Bool) -> Void = { _, _ in },
         playLine: @escaping @MainActor (MeetingLine) -> Void = { _ in },
         rewriteNotes: @escaping @MainActor () -> Void = {},
-        transcribeAgain: @escaping @MainActor () -> Void = {}
+        transcribeAgain: @escaping @MainActor () -> Void = {},
+        readInOtherLanguage: @escaping @MainActor () -> Void = {}
     ) {
+        self.readInOtherLanguage = readInOtherLanguage
         self.rewriteNotes = rewriteNotes
         self.transcribeAgain = transcribeAgain
         self.renameVoice = renameVoice

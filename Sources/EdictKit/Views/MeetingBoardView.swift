@@ -205,6 +205,9 @@ public struct MeetingBoardView: View {
                 out.append(.init(headline: "\(speaker.trackName) track", detail: problem))
             }
         }
+        if let notice = state.languageNotice {
+            out.append(.init(headline: "Language changed", detail: notice))
+        }
         return out
     }
 
@@ -297,6 +300,11 @@ public struct MeetingBoardView: View {
             HStack(spacing: D.space.sm) {
                 SilkscreenLabel(state.record.app.displayName, weight: .tiny)
                 SilkscreenLabel(MeetingDigest.startLine(state.record.startedAt), weight: .tiny)
+                // Only where there is a choice: with one language set up there is nothing to say.
+                if state.otherLanguageIdentifier != nil {
+                    SilkscreenLabel(MeetingLanguageWatch.name(state.record.localeIdentifier), weight: .tiny)
+                        .accessibilityLabel("Read as \(MeetingLanguageWatch.name(state.record.localeIdentifier))")
+                }
             }
         }
     }
@@ -376,10 +384,25 @@ public struct MeetingBoardView: View {
                         .help("Runs the after-call pass for this meeting: a slower, more accurate transcript with the voices apart, and the notes rewritten from it.")
                 }
 
+                if let other = otherLanguageToReadIn {
+                    TapeButton("Read in \(MeetingLanguageWatch.name(other))", action: actions.readInOtherLanguage)
+                        .help("For a meeting written down in the wrong language. Runs the after-call pass over the recording again as \(MeetingLanguageWatch.name(other)) instead of \(MeetingLanguageWatch.name(state.record.localeIdentifier)), and rewrites the notes from it.")
+                }
+
                 readOutKey
             }
         }
         .fixedSize()
+    }
+
+    /// The language a finished meeting's recording can be read again in: the user's other one,
+    /// while no pass is waiting or running.
+    private var otherLanguageToReadIn: String? {
+        guard state.phase == .finished, !state.record.audioFiles.isEmpty else { return nil }
+        switch state.record.accuratePass {
+        case .waiting, .running: return nil
+        case .none, .done, .failed: return state.otherLanguageIdentifier
+        }
     }
 
     /// A finished meeting with audio whose after-call pass failed or was never run.

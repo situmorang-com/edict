@@ -94,6 +94,7 @@ public enum MeetingFixtures {
         state.volatile = [:]
         state.trackLive = [:]
         state.notesStatus = .idle
+        state.otherLanguageIdentifier = "id-ID"
         return state
     }
 
@@ -175,6 +176,9 @@ public enum MeetingFixtures {
         state.volatile = [.others: "Kalau begitu nanti saya kabari lagi"]
         state.trackLive = [.me: true, .others: true]
         state.notesStatus = .writing
+        // The meeting this fixture shows was started in English and found to be Indonesian.
+        state.otherLanguageIdentifier = "en-US"
+        state.languageNotice = MeetingLanguageWatch.notice(from: "en-US", to: "id-ID")
         return state
     }
 

@@ -559,6 +559,27 @@ written for any agent that writes minutes, and Edict is one implementation of it
 - **The standard and the code change together.** A definition edited in the skill and not in
   `MeetingNotesCheck`, or the other way round, is a bug in whichever was left.
 
+**The language of a meeting** (2026-12-03). `Data/MeetingLanguageWatch.swift` is **data** and pure.
+A meeting opens being read twice, in the language it started in and in the user's other one, until
+the watch says which it is (RECON, "The language of a meeting"). Five rules hold:
+
+- **The language is found by reading, never assumed.** Neither speech model can be asked, and a
+  model reading the wrong language writes fluent nonsense. The verdict compares how many function
+  words each reading holds in its own language; `LanguageScorer`'s share cannot tell the two apart
+  and is not used for this.
+- **A result says which reading it came from, for good.** `.line` and `.volatile` are the first
+  analyzer's, `.alternateLine` and `.alternateVolatile` the second's, before and after the choice.
+  `MeetingController` alone decides which of them is the transcript (`readingAlternate`); a track
+  never relabels, so a result in flight when the choice is made cannot land in the wrong one.
+- **Nothing is built on a reading that lost.** On a change the first reading's lines, pointers,
+  notes and summary are dropped and the transcript is the second's from the start. No pointers are
+  written while the watch is undecided.
+- **`MeetingRecord.localeIdentifier` is the language the meeting was found to be in.** The notes
+  and the after-call pass follow it. READ IN … on a finished meeting changes it and runs the
+  after-call pass again.
+- **Counts in the log, never words.** The watch logs how many markers and words each reading
+  held, and nothing of what they were.
+
 **Capture and the after-call pass** (2026-12-03). `Engine/ChannelFold.swift` is **engine**. Four
 rules, each bought with a lost recording (RECON, "The microphone during a call that uses voice
 processing"):

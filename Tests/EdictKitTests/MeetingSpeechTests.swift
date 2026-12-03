@@ -185,6 +185,8 @@ private final class Collector: @unchecked Sendable {
     private var order: [UUID] = []
     private(set) var arrivals: [Double] = []
     private(set) var volatiles = 0
+    private var second: [UUID: MeetingLine] = [:]
+    private var secondOrder: [UUID] = []
 
     func take(_ event: MeetingTrackEvent) {
         lock.withLock {
@@ -193,15 +195,20 @@ private final class Collector: @unchecked Sendable {
                 if byID[line.id] == nil { order.append(line.id) }
                 byID[line.id] = line
                 arrivals.append(MeetingUptimeClock.uptime())
+            case .alternateLine(let line):
+                if second[line.id] == nil { secondOrder.append(line.id) }
+                second[line.id] = line
             case .volatile:
                 volatiles += 1
-            case .live, .problem:
+            case .live, .problem, .alternateVolatile:
                 break
             }
         }
     }
 
     var lines: [MeetingLine] { lock.withLock { order.compactMap { byID[$0] } } }
+    /// What the second reading wrote, in the meeting's other language.
+    var alternateLines: [MeetingLine] { lock.withLock { secondOrder.compactMap { second[$0] } } }
     var arrivalTimes: [Double] { lock.withLock { arrivals } }
 }
 
@@ -544,6 +551,116 @@ struct MeetingSpeechTests {
         #expect(stats.droppedWhilePaused > 0)
         #expect(wordError(after.map(\.text).joined(separator: " "), against: rendered[1].text) < 0.3)
         #expect(abs(fileSeconds - second[0].end) < 0.5)
+    }
+}
+
+// MARK: - The language of a meeting
+
+@Suite("Meeting language — the opening read in two languages",
+       .enabled(if: ProcessInfo.processInfo.environment["EDICT_SPEECH_TESTS"] == "1"),
+       .serialized)
+struct MeetingLanguageSpeechTests {
+
+    private func evidence(_ lines: [MeetingLine], as locale: String) -> MeetingLanguageWatch.Evidence {
+        MeetingLanguageWatch.evidence(of: lines.map(\.text), as: locale)
+    }
+
+    /// A track opened in `started`, read in `other` as well, fed speech in `spoken`.
+    @Test("A meeting opened in the wrong language is found out, and one opened in the right one is kept", arguments: [
+        ["en-US", "id-ID", "id-ID"], ["en-US", "id-ID", "en-US"], ["id-ID", "en-US", "en-US"], ["id-ID", "en-US", "id-ID"],
+    ])
+    func wrongLanguage(_ languages: [String]) async throws {
+        let (started, other, spoken) = (languages[0], languages[1], languages[2])
+        guard await modelsInstalled(started), await modelsInstalled(other) else {
+            print("[meeting language] \(started)/\(other): models not installed, skipped")
+            return
+        }
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let rendered = try synthesise(spoken, into: directory)
+
+        let engine = SpeechEngine()
+        try await engine.prepare(localeIdentifier: started)
+        let collector = Collector()
+        let resolution = await engine.resolveImportPass(preferGeneral: true, localeIdentifier: started)
+        let pass = try #require(resolution.pass, "\(resolution.reason ?? "")")
+        let format = try #require(await engine.bestAudioFormat(for: pass))
+        let track = try await MeetingTrack.open(
+            speaker: .others, module: pass.module, locale: Locale(identifier: pass.canonicalIdentifier),
+            analyzerFormat: format, fileURL: nil, onEvent: { collector.take($0) }
+        )
+        let second = try #require(await engine.resolveImportPass(preferGeneral: true, localeIdentifier: other).pass)
+        let secondFormat = try #require(await engine.bestAudioFormat(for: second))
+        #expect(secondFormat == format, "the two languages' models want different audio formats")
+        try await track.openAlternate(module: second.module, locale: Locale(identifier: second.canonicalIdentifier))
+        #expect(track.reading == .both)
+
+        // The first three paragraphs side by side, then the choice, then the rest.
+        let opening: [Piece] = [.audio(0, rendered[0].url), .gap(1), .audio(1, rendered[1].url), .gap(1), .audio(2, rendered[2].url), .gap(2)]
+        let spans = try await feed(opening, startAt: 0, speed: 4) { track.append($0, meetingSeconds: $1) }
+        try await Task.sleep(for: .seconds(3))
+        let current = evidence(collector.lines, as: started), alternate = evidence(collector.alternateLines, as: other)
+        let verdict = MeetingLanguageWatch.verdict(current: current, other: alternate)
+        print("""
+            [meeting language] started \(started), spoken \(spoken), \(f(spans.last?.end ?? 0, 0)) s of audio: \
+            \(started) reading \(current.markers) markers of \(current.words) words, \
+            \(other) reading \(alternate.markers) of \(alternate.words) → \(verdict)
+            """)
+        #expect(verdict == (spoken == started ? .keep : .change))
+
+        let linesBefore = collector.lines.count, alternateBefore = collector.alternateLines.count
+        await track.settle(keepAlternate: verdict == .change)
+        #expect(track.reading == (verdict == .change ? .alternate : .main))
+        let rest = try await feed([.audio(3, rendered[3].url), .gap(1), .audio(4, rendered[4].url)], startAt: (spans.last?.end ?? 0) + 2, speed: 4) {
+            track.append($0, meetingSeconds: $1)
+        }
+        _ = await track.finish()
+        let after = verdict == .change ? Array(collector.alternateLines.dropFirst(alternateBefore)) : Array(collector.lines.dropFirst(linesBefore))
+        let silent = verdict == .change ? collector.lines.count - linesBefore : collector.alternateLines.count - alternateBefore
+        let heard = after.filter { $0.start >= rest[0].start - 1 }.map(\.text).joined(separator: " ")
+        let truth = rendered[3].text + " " + rendered[4].text
+        print("[meeting language]   after the choice: \(after.count) lines, word error \(f(wordError(heard, against: truth))), the dropped reading wrote \(silent)")
+        #expect(wordError(heard, against: truth) < 0.3)
+        // The reading that lost says nothing more.
+        #expect(silent == 0)
+        // And the winner's lines sit on the meeting's clock, wherever its own analyzer started.
+        // (A final for the opening can still arrive after the choice, so only the end is bounded.)
+        #expect(after.allSatisfy { $0.end <= (rest.last?.end ?? 0) + 2 })
+        #expect(after.contains { $0.start >= rest[0].start - 1 })
+    }
+
+    /// `EDICT_LANGUAGE_AUDIO=<file>:<started>:<other>` reads a private recording both ways and
+    /// prints how the evidence grew, by the minute. Nothing of what was said is printed.
+    @Test("How fast the two readings of a real recording part")
+    func realRecording() async throws {
+        guard let spec = ProcessInfo.processInfo.environment["EDICT_LANGUAGE_AUDIO"] else { return }
+        let parts = spec.split(separator: ":").map(String.init)
+        let (path, started, other) = (parts[0], parts[1], parts[2])
+        let engine = SpeechEngine()
+        try await engine.prepare(localeIdentifier: started)
+        let collector = Collector()
+        let pass = try #require(await engine.resolveImportPass(preferGeneral: true, localeIdentifier: started).pass)
+        let format = try #require(await engine.bestAudioFormat(for: pass))
+        let track = try await MeetingTrack.open(
+            speaker: .others, module: pass.module, locale: Locale(identifier: pass.canonicalIdentifier),
+            analyzerFormat: format, fileURL: nil, onEvent: { collector.take($0) }
+        )
+        let second = try #require(await engine.resolveImportPass(preferGeneral: true, localeIdentifier: other).pass)
+        try await track.openAlternate(module: second.module, locale: Locale(identifier: second.canonicalIdentifier))
+        _ = try await feed([.audio(0, URL(fileURLWithPath: path))], startAt: 0, speed: 6) { track.append($0, meetingSeconds: $1) }
+        _ = await track.finish()
+        var decidedAt: Double?
+        var row: [String] = []
+        for minute in stride(from: 0.5, through: 10, by: 0.5) {
+            let end = minute * 60
+            let current = evidence(collector.lines.filter { $0.end <= end }, as: started)
+            let alternate = evidence(collector.alternateLines.filter { $0.end <= end }, as: other)
+            let verdict = MeetingLanguageWatch.verdict(current: current, other: alternate)
+            if decidedAt == nil, verdict != .undecided { decidedAt = minute }
+            row.append("\(f(minute, 1)):\(current.markers)/\(current.words) v \(alternate.markers)/\(alternate.words) \(verdict)")
+        }
+        print("[meeting language] real recording, started \(started), other \(other): decided at minute \(decidedAt.map { f($0, 1) } ?? "never")")
+        print("[meeting language]   " + row.joined(separator: " | "))
     }
 }
 

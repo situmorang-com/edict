@@ -93,10 +93,26 @@ public struct MeetingTranscript: Sendable, Hashable, Decodable {
         /// Lines only large-v2 heard, added where large-v3 had nothing.
         public var filled: Int
 
-        public init(agree: Int, disagree: Int, filled: Int) {
+        /// Of the lines long enough to judge, the share the two readers dispute. `nil` from a tool
+        /// older than 2026-12-03.
+        public var disputedShare: Double?
+        /// The tool's own verdict that the recording may not be in the language it was forced
+        /// to: the readers dispute most lines over at least half of it, which is what two
+        /// translations look like beside each other.
+        public var languageInDoubt: Bool?
+
+        public init(agree: Int, disagree: Int, filled: Int, disputedShare: Double? = nil, languageInDoubt: Bool? = nil) {
             self.agree = agree
             self.disagree = disagree
             self.filled = filled
+            self.disputedShare = disputedShare
+            self.languageInDoubt = languageInDoubt
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case agree, disagree, filled
+            case disputedShare = "disputed_share"
+            case languageInDoubt = "language_in_doubt"
         }
     }
 

@@ -977,8 +977,9 @@ private struct MeetingsSection: View {
                             }
                             Spacer(minLength: 0)
                         }
-                        Text("The live transcript follows one language. A call that mixes both is read "
-                             + "properly by the after-call pass.")
+                        Text("The language a meeting starts in. Edict reads the opening in both and changes "
+                             + "by itself if the other one is being spoken. A call that mixes the two is "
+                             + "written in whichever it opened with, live and after the call.")
                             .typeStyle(D.type.explain)
                             .foregroundStyle(D.color.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)

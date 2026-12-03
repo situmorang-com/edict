@@ -1874,6 +1874,135 @@ Not verified:
 - The section was rendered from fixtures on the board and checked in tests in the Markdown file.
   It was not seen in the running app.
 
+## The language of a meeting (2026-12-03)
+
+A fifteen-minute call held in Indonesian was recorded on 2026-12-02 with the meeting language at
+its default, English. Everything Edict made of it was wrong, and nothing said so: the live
+transcript was English-looking nonsense, the summary described things nobody said, and the
+after-call pass would have been forced to English as well. Every meeting on this Mac had been
+recorded as `en-US`, so every Indonesian one came out this way.
+
+### The same recording, read four ways
+
+Private recording, 15 min 39 s, about 8 minutes of speech by the speaker model's count, two
+voices. One run each, M5 Pro, macOS 27.
+
+| Reading | What came out |
+|---|---|
+| Apple `DictationTranscriber`, en-US, whole file | 175 words, not the conversation |
+| Apple `DictationTranscriber`, id-ID, whole file | 885 words, the conversation |
+| Whisper large-v3 + large-v2, forced `id` (`transcribe-meeting`) | Indonesian as spoken; readers agree on 208 of 220 lines |
+| Whisper large-v3 + large-v2, forced `en` | a fluent English **translation**; readers agree on 59 of 97 lines; "no Indonesian stretches found" |
+
+The recording was fine. The language was the whole fault.
+
+### What cannot tell the two apart
+
+- **`LanguageScorer.verdict` on the two Apple readings**: en-US 1.00 (85 of 176 tokens matched),
+  id-ID 0.99 (581 of 883). Margin 0.01, not confident. The score is each language's *share* of
+  the evidence in its own text, and nonsense written by the English model is made of English
+  words. (`DualPassImporter`'s header reports margins of 0.80–1.00 on a clean fixture; this is a
+  real call.)
+- **One transcript by itself.** The live English reading of the Indonesian call matched 212 of 422
+  tokens (0.50); the live readings of two English calls matched 0.62 and 0.67. By two-minute
+  window the Indonesian call ran 0.32–0.64 and the English ones 0.56–0.77. They overlap, so there
+  is no check that looks at one reading and says "this is not English".
+- **Whisper's text.** Forced to the wrong language it translates, and the translation reads well.
+
+### What can: the count of function words, with interjections left out
+
+`MeetingLanguageWatch` compares how many tokens each reading holds that are function words or
+affixes of its own language. A first version counted everything `LanguageScorer` matches:
+
+| First ten minutes of | en-US reading, markers / words | id-ID reading | Ratio |
+|---|---|---|---|
+| the Indonesian call | 107 / 224 | 442 / 643 | 4.1, but 1.96 at 3.5 min |
+| an English call (9 min) | 344 / 543 | 11 / 154 | 31 |
+| an English briefing | 873 / 1,467 | 0 / 266 | — |
+
+The English reading of Indonesian speech is a quarter interjections: "yeah" alone was 54 of its
+212 matched tokens in the live transcript ("iya" comes out as "yeah"), with "okay", "oh" and "so"
+behind it. Words that answer in any language are now left out of both readings' evidence:
+
+| Minute | Indonesian call: en-US v id-ID | English call: en-US v id-ID |
+|---|---|---|
+| 1.0 | 3 v 11 | 21 v 0 |
+| 2.0 | 4 v 28 | 63 v 0 |
+| 2.5 | 9 v 44 | 64 v 0 |
+| 3.5 | 31 v 90 | 102 v 0 |
+| 5.0 | 42 v 157 | 174 v 0 |
+| 10.0 | 92 v 389 | 294 v 1 |
+
+After 2.0 minutes the Indonesian call's ratio never fell under 2.9. The thresholds kept: decide
+once the stronger reading holds 25 markers, for the reading with 2.5 times the other's. Started
+the other way round, in Indonesian, the Indonesian call is kept (46 v 8 at 2.5 minutes); the
+English call was run that way only before interjections were left out, and changed at 2 minutes
+(2 v 69).
+Both real calls open slowly, so "2 minutes" is mostly silence: on synthetic speech 32–42 s is
+enough.
+
+### How it runs
+
+While a meeting opens, each track feeds a second analyzer in the user's other language beside its
+own (`MeetingTrack.openAlternate`). The second's finals arrive as `.alternateLine` and are shown
+to nobody. When the watch decides, the loser is retired: its analyzer is cancelled, and if it was
+the first reading its lines and anything built from them are dropped and the second reading
+becomes the transcript from the first second. No pointers are written until then. Undecided after
+10 minutes, the meeting keeps the language it started in; a meeting that ends sooner is decided
+on 12 markers.
+
+`EDICT_SPEECH_TESTS=1`, `say` voices Samantha and Damayanti, one track at 4× realtime, three
+paragraphs before the choice and two after:
+
+| Started in | Spoken | Own reading, markers of words | Other reading | Verdict | Word error after |
+|---|---|---|---|---|---|
+| en-US | Indonesian | 0 of 49 | 50 of 75 | change | 0.02 |
+| en-US | English | 43 of 76 | 1 of 64 | keep | 0.03 |
+| id-ID | English | 1 of 61 | 43 of 76 | change | 0.03 |
+| id-ID | Indonesian | 50 of 75 | 0 of 49 | keep | 0.02 |
+
+In all four the reading that lost wrote nothing after the choice, and the en-US `SpeechTranscriber`
+and the id-ID `DictationTranscriber` reported the same audio format, which one chunker feeding
+both depends on. The six tests of `MeetingSpeechTests` and `MeetingLanguageSpeechTests` passed
+together.
+
+### After the call
+
+`transcribe-meeting` now counts, per piece, the lines long enough to judge that its two readers
+dispute, and says when the language is in doubt (disputed in at least 35% of a piece's judged
+lines, over pieces covering half the recording):
+
+| Recording, forced to | Judged lines disputed | Recording in doubted pieces |
+|---|---|---|
+| Indonesian call, `en` | 52% | 58% |
+| Indonesian call, `id` | 9% | 0% |
+| English call, `en` | 15% | 0% |
+| English briefing (first 10 min), `en` | 2% | 0% |
+
+(The two English rows are the call-side track alone; the Indonesian rows are the mixed file.)
+
+When the tool reports doubt, Edict's after-call pass reads the recording again in the other
+language and keeps the reading with the lower disputed share, and the meeting's language becomes
+that one. READ IN … on a finished meeting does the same by hand.
+
+### Not verified
+
+- **No live call has run this.** Everything above is files fed through `MeetingTrack` and the
+  tool run by hand. Two tracks with two analyzers each, plus a dictation, at realtime on a real
+  call: not run, and the processor and memory cost of the second pair was not measured.
+- **One Indonesian recording and two English ones** set every threshold here.
+- **A call in both languages.** Each reading should hold plenty and the watch stay undecided, so
+  the meeting keeps its starting language and the other language's stretches are still nonsense
+  live and translation after the call. Not measured, and not fixed: the tool's `--id` ranges are
+  not used by Edict.
+- **A meeting that changes language after the choice** is not noticed live. The after-call check
+  may catch it if most of the recording is in the other language.
+- **The after-call second run** was exercised by running the tool both ways by hand and reading
+  its verdict; the controller path that does it was not run end to end. It doubles a long pass.
+- **File import** runs the same tool and does not act on its doubt.
+- The board's language label, notice and READ IN key were rendered from fixtures, not seen in the
+  running app.
+
 ## The microphone during a call that uses voice processing (2026-12-03)
 
 Three WhatsApp calls were recorded with the user's whole side missing: the one of 2026-12-01
